@@ -12,9 +12,10 @@ import androidx.annotation.RequiresApi
 
 internal enum class CameraThermalLoad { Normal, Reduced, Cooling }
 
-/** Roughly 15 display updates per second from 30/60 fps input, allowing timestamp jitter. */
+/** Present every 24–30 fps image and alternate 60 fps images on a warm viewfinder. */
 internal fun skipWarmPreviewFrame(reduced: Boolean, previousNs: Long, nowNs: Long): Boolean =
-    reduced && previousNs > 0 && nowNs > previousNs && nowNs - previousNs < 63_000_000L
+    previousNs > 0 && nowNs >= previousNs &&
+        (nowNs == previousNs || (reduced && nowNs - previousNs < 30_000_000L))
 
 internal class CameraThermalPolicy {
     var load = CameraThermalLoad.Normal

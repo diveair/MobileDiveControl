@@ -54,7 +54,7 @@ data class SealMonitor(
 
 val AppState.vacuumMenuAvailable: Boolean
     get() = safety.sealMonitor.dismissedVacuumSetup && (mode == AppMode.CameraLive || mode == AppMode.CameraAdjust) &&
-        !camera.recordingPaused && !camera.panoramaReviewAvailable && !diveProfile.stopExpanded && !airAlertVisible(this)
+        !camera.recordingPaused && !camera.panoramaReviewAvailable && !stopExpanded && !airAlertVisible(this)
 
 internal object SealMonitoring {
     val limits = SafetyThresholds()

@@ -1,0 +1,670 @@
+{
+  "model": "SM-S931W",
+  "test": "S25 recoverable UHD60 writer",
+  "cameraAtShutterMeasured": false,
+  "workerTrace": {
+    "trace": "nov30-hdrprofile.trace",
+    "threadCpuUs": {
+      "CameraX-camerax_io_0": 1064533,
+      "CameraX-camerax_io_1": 1010315,
+      "CameraX-camerax_high_priority": 433868,
+      "CameraX-camerax_audio_1": 95794
+    },
+    "groupsPct": {
+      "Other": 38.96,
+      "NAL scan / convert": 21.76,
+      "Audio": 12.59,
+      "MP4 index / recovery": 10.7,
+      "Codec output": 10.63,
+      "Other MP4 operations": 2.99,
+      "YUV conversion": 1.21,
+      "Analysis dispatch": 1.16
+    },
+    "topLeavesPct": {
+      "jdk.internal.misc.Unsafe.park": 46.63,
+      "libcore.io.Memory.peekIntNative": 15.52,
+      "java.lang.Long.numberOfLeadingZeros": 4.27,
+      "android.media.MediaCodec.releaseOutputBuffer": 3.61,
+      "android.media.AudioRecord.native_read_in_direct_buffer": 3.56,
+      "android.media.MediaCodec.native_queueInputBuffer": 2.61,
+      "java.nio.DirectByteBuffer.getInt": 2.36,
+      "com.google.common.base.Preconditions.checkNotNull": 2.01,
+      "libcore.io.Memory.peekInt": 1.61,
+      "sun.nio.ch.FileDispatcherImpl.write0": 1.56,
+      "java.nio.Buffer.checkIndex": 1.32,
+      "com.google.common.base.Preconditions.checkState": 0.87
+    }
+  },
+  "encoderFraming": {
+    "0": {
+      "packets": [
+        {
+          "flags": 2,
+          "pts": 1000000,
+          "size": 90,
+          "framing": "annexb",
+          "nalSizes": [
+            23,
+            40,
+            15
+          ]
+        },
+        {
+          "flags": 1,
+          "pts": 1000000,
+          "size": 15228,
+          "framing": "annexb",
+          "nalSizes": [
+            15224
+          ]
+        },
+        {
+          "flags": 0,
+          "pts": 1016666,
+          "size": 934,
+          "framing": "annexb",
+          "nalSizes": [
+            930
+          ]
+        },
+        {
+          "flags": 0,
+          "pts": 1033333,
+          "size": 529,
+          "framing": "annexb",
+          "nalSizes": [
+            525
+          ]
+        }
+      ],
+      "headers": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "decodedHashes": [
+        "603f56e60dae0d382a53f1623819054a",
+        "9f33e4dec909930ffba512e5ecd1e4f4",
+        "07ddac83e4c87be9b6d9b45c3dfe0dab"
+      ],
+      "formatCsd": "0000000140010c01ffff222000000300b00000030000030099ac0900000001420101222000000300b00000030000030099a001e02002207c4b65aee4c92ea6e12241205da14250000000014401c1e30c32190890783c1ef61280",
+      "csdMatchesConfigBuffer": true
+    },
+    "4": {
+      "packets": [
+        {
+          "flags": 2,
+          "pts": 1000000,
+          "size": 90,
+          "framing": "length4",
+          "nalSizes": [
+            23,
+            40,
+            15
+          ]
+        },
+        {
+          "flags": 1,
+          "pts": 1000000,
+          "size": 15228,
+          "framing": "length4",
+          "nalSizes": [
+            15224
+          ]
+        },
+        {
+          "flags": 0,
+          "pts": 1016666,
+          "size": 934,
+          "framing": "length4",
+          "nalSizes": [
+            930
+          ]
+        },
+        {
+          "flags": 0,
+          "pts": 1033333,
+          "size": 529,
+          "framing": "length4",
+          "nalSizes": [
+            525
+          ]
+        }
+      ],
+      "headers": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "decodedHashes": [
+        "603f56e60dae0d382a53f1623819054a",
+        "9f33e4dec909930ffba512e5ecd1e4f4",
+        "07ddac83e4c87be9b6d9b45c3dfe0dab"
+      ],
+      "formatCsd": "0000001740010c01ffff222000000300b00000030000030099ac0900000028420101222000000300b00000030000030099a001e02002207c4b65aee4c92ea6e12241205da142500000000f4401c1e30c32190890783c1ef61280",
+      "csdMatchesConfigBuffer": true
+    }
+  },
+  "codecToWriter": {
+    "0": {
+      "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160, 10277 kb/s, SAR 1:1 DAR 16:9, 60 fps, 60 tbr, 90k tbn (default)",
+      "packetsSha256": "8f8e536f0c7ffc25f995464d73a2dae1cfdd5c1debbd2e7d0bb36c1edea5f6bb",
+      "frames": 192,
+      "minIntervalMs": 16.666666666666668,
+      "maxIntervalMs": 16.666666666666668,
+      "pixelsSha256": "3e89748e5161703d28dab9f1ef7014a9c2c5931a6b3d02ddff11bcbb95cb0275",
+      "topLumaSteps": [
+        0,
+        146,
+        292,
+        438,
+        585,
+        731,
+        877,
+        1023
+      ],
+      "bottomChromaSteps": [
+        [
+          0,
+          147,
+          293,
+          439,
+          585,
+          731,
+          877,
+          1023
+        ],
+        [
+          1023,
+          877,
+          731,
+          585,
+          439,
+          293,
+          147,
+          0
+        ]
+      ]
+    },
+    "4": {
+      "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160, 10277 kb/s, SAR 1:1 DAR 16:9, 60 fps, 60 tbr, 90k tbn (default)",
+      "packetsSha256": "8f8e536f0c7ffc25f995464d73a2dae1cfdd5c1debbd2e7d0bb36c1edea5f6bb",
+      "frames": 192,
+      "minIntervalMs": 16.666666666666668,
+      "maxIntervalMs": 16.666666666666668,
+      "pixelsSha256": "3e89748e5161703d28dab9f1ef7014a9c2c5931a6b3d02ddff11bcbb95cb0275",
+      "topLumaSteps": [
+        0,
+        146,
+        292,
+        438,
+        585,
+        731,
+        877,
+        1023
+      ],
+      "bottomChromaSteps": [
+        [
+          0,
+          147,
+          293,
+          439,
+          585,
+          731,
+          877,
+          1023
+        ],
+        [
+          1023,
+          877,
+          731,
+          585,
+          439,
+          293,
+          147,
+          0
+        ]
+      ]
+    }
+  },
+  "muxerReplay": {
+    "chart105": {
+      "timings": [
+        {
+          "lengthPrefixed": false,
+          "samples": 1029,
+          "cpuMs": 975.670572,
+          "wallMs": 981.43791
+        },
+        {
+          "lengthPrefixed": true,
+          "samples": 1029,
+          "cpuMs": 88.788038,
+          "wallMs": 90.930326
+        },
+        {
+          "lengthPrefixed": true,
+          "samples": 1029,
+          "cpuMs": 81.039021,
+          "wallMs": 88.098289
+        },
+        {
+          "lengthPrefixed": false,
+          "samples": 1029,
+          "cpuMs": 955.225402,
+          "wallMs": 959.403297
+        }
+      ],
+      "files": {
+        "ordinary": {
+          "crc": "a98dcb569f95ba05748d25cd0d228cb3c0c4a1418ded2c67554c1a6caaeb7e0f",
+          "perTrack": [
+            576,
+            453
+          ],
+          "decoded": [
+            "78dd434bf684d346c0c43706ee19e29f016241e334ba2c02f95138a23b220752",
+            "8985e5cb8db64e8207d74aa0e0a25bd6720fa4440d17b1b3fbb68e2822981ca7"
+          ],
+          "stream": "Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160 [SAR 1:1 DAR 16:9], 105053 kb/s, 60 fps, 60 tbr, 90k tbn (default)"
+        },
+        "ordinary-partial": {
+          "crc": "c9fea121e81bc86bfe8c0deeb95a91032f87cf9fcb31f6b96986fe976365fe38",
+          "perTrack": [
+            361,
+            284
+          ],
+          "decoded": [
+            "78dd434bf684d346c0c43706ee19e29f016241e334ba2c02f95138a23b220752",
+            "8985e5cb8db64e8207d74aa0e0a25bd6720fa4440d17b1b3fbb68e2822981ca7"
+          ],
+          "stream": "Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160 [SAR 1:1 DAR 16:9], 104942 kb/s, 60 fps, 60 tbr, 90k tbn (default)"
+        },
+        "fast": {
+          "crc": "a98dcb569f95ba05748d25cd0d228cb3c0c4a1418ded2c67554c1a6caaeb7e0f",
+          "perTrack": [
+            576,
+            453
+          ],
+          "decoded": [
+            "78dd434bf684d346c0c43706ee19e29f016241e334ba2c02f95138a23b220752",
+            "8985e5cb8db64e8207d74aa0e0a25bd6720fa4440d17b1b3fbb68e2822981ca7"
+          ],
+          "stream": "Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160 [SAR 1:1 DAR 16:9], 105053 kb/s, 60 fps, 60 tbr, 90k tbn (default)"
+        },
+        "fast-partial": {
+          "crc": "c9fea121e81bc86bfe8c0deeb95a91032f87cf9fcb31f6b96986fe976365fe38",
+          "perTrack": [
+            361,
+            284
+          ],
+          "decoded": [
+            "78dd434bf684d346c0c43706ee19e29f016241e334ba2c02f95138a23b220752",
+            "8985e5cb8db64e8207d74aa0e0a25bd6720fa4440d17b1b3fbb68e2822981ca7"
+          ],
+          "stream": "Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160 [SAR 1:1 DAR 16:9], 104942 kb/s, 60 fps, 60 tbr, 90k tbn (default)"
+        }
+      }
+    },
+    "hardware60": {
+      "timings": [
+        {
+          "lengthPrefixed": false,
+          "samples": 1029,
+          "cpuMs": 698.31195,
+          "wallMs": 699.3584
+        },
+        {
+          "lengthPrefixed": true,
+          "samples": 1029,
+          "cpuMs": 70.158189,
+          "wallMs": 71.761087
+        },
+        {
+          "lengthPrefixed": true,
+          "samples": 1029,
+          "cpuMs": 68.419468,
+          "wallMs": 73.066253
+        },
+        {
+          "lengthPrefixed": false,
+          "samples": 1029,
+          "cpuMs": 692.585008,
+          "wallMs": 717.91863
+        }
+      ],
+      "files": {
+        "ordinary": {
+          "packetManifestSha256": "5a556646b08f0e3ded8fb5d86f75e38d93e6a559ce9c38f78d5684b66c7e84cf",
+          "perTrack": [
+            576,
+            453
+          ],
+          "decoded": [
+            "d2e7647d90ed55dbdeac18fb1312674e7dbdaca3b3b022c54fcf21b1c462c29e",
+            "6247f91667c49b89cfa5f4f1b60b09af4ee62fd5e30f2ed9f1b741b7f64b3222"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160, 74963 kb/s, SAR 1:1 DAR 16:9, 60 fps, 60 tbr, 90k tbn (default)"
+        },
+        "ordinary-partial": {
+          "packetManifestSha256": "7ad714e29be56c95f2ea337adfcabfbf398e5e077158de47c516561c78b27bf9",
+          "perTrack": [
+            361,
+            284
+          ],
+          "decoded": [
+            "d2e7647d90ed55dbdeac18fb1312674e7dbdaca3b3b022c54fcf21b1c462c29e",
+            "6247f91667c49b89cfa5f4f1b60b09af4ee62fd5e30f2ed9f1b741b7f64b3222"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160, 75115 kb/s, SAR 1:1 DAR 16:9, 60 fps, 60 tbr, 90k tbn (default)"
+        },
+        "fast": {
+          "packetManifestSha256": "5a556646b08f0e3ded8fb5d86f75e38d93e6a559ce9c38f78d5684b66c7e84cf",
+          "perTrack": [
+            576,
+            453
+          ],
+          "decoded": [
+            "d2e7647d90ed55dbdeac18fb1312674e7dbdaca3b3b022c54fcf21b1c462c29e",
+            "6247f91667c49b89cfa5f4f1b60b09af4ee62fd5e30f2ed9f1b741b7f64b3222"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160, 74963 kb/s, SAR 1:1 DAR 16:9, 60 fps, 60 tbr, 90k tbn (default)"
+        },
+        "fast-partial": {
+          "packetManifestSha256": "7ad714e29be56c95f2ea337adfcabfbf398e5e077158de47c516561c78b27bf9",
+          "perTrack": [
+            361,
+            284
+          ],
+          "decoded": [
+            "d2e7647d90ed55dbdeac18fb1312674e7dbdaca3b3b022c54fcf21b1c462c29e",
+            "6247f91667c49b89cfa5f4f1b60b09af4ee62fd5e30f2ed9f1b741b7f64b3222"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 3840x2160, 75115 kb/s, SAR 1:1 DAR 16:9, 60 fps, 60 tbr, 90k tbn (default)"
+        }
+      }
+    },
+    "live60": {
+      "timings": [
+        {
+          "lengthPrefixed": false,
+          "samples": 1023,
+          "cpuMs": 602.050899,
+          "wallMs": 621.086663
+        },
+        {
+          "lengthPrefixed": true,
+          "samples": 1023,
+          "cpuMs": 62.885987,
+          "wallMs": 63.617972
+        },
+        {
+          "lengthPrefixed": true,
+          "samples": 1023,
+          "cpuMs": 61.327521,
+          "wallMs": 61.376916
+        },
+        {
+          "lengthPrefixed": false,
+          "samples": 1023,
+          "cpuMs": 594.117019,
+          "wallMs": 599.835897
+        }
+      ],
+      "files": {
+        "ordinary": {
+          "packetManifestSha256": "fede191a8b1c045104453fec6180d099977cf3602b10c0d99d8d6ffb27185107",
+          "perTrack": [
+            576,
+            447
+          ],
+          "decoded": [
+            "4af775ff0f34bf3f4cf360f87f7c3aa14184beb4a0eb4f76a991a1cb4fc83e07",
+            "b257e32615248f516784863adc17f9c258042514e6163629da225805dcc30f8e"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 64118 kb/s, SAR 1:1 DAR 16:9, 59.99 fps, 60 tbr, 90k tbn (default)"
+        },
+        "ordinary-partial": {
+          "packetManifestSha256": "36b9845c3569afbf700d63dbf4e7129ded96de7e40c81a6c09412619675fe885",
+          "perTrack": [
+            362,
+            280
+          ],
+          "decoded": [
+            "4af775ff0f34bf3f4cf360f87f7c3aa14184beb4a0eb4f76a991a1cb4fc83e07",
+            "b257e32615248f516784863adc17f9c258042514e6163629da225805dcc30f8e"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 64562 kb/s, SAR 1:1 DAR 16:9, 59.99 fps, 60 tbr, 90k tbn (default)"
+        },
+        "fast": {
+          "packetManifestSha256": "fede191a8b1c045104453fec6180d099977cf3602b10c0d99d8d6ffb27185107",
+          "perTrack": [
+            576,
+            447
+          ],
+          "decoded": [
+            "4af775ff0f34bf3f4cf360f87f7c3aa14184beb4a0eb4f76a991a1cb4fc83e07",
+            "b257e32615248f516784863adc17f9c258042514e6163629da225805dcc30f8e"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 64118 kb/s, SAR 1:1 DAR 16:9, 59.99 fps, 60 tbr, 90k tbn (default)"
+        },
+        "fast-partial": {
+          "packetManifestSha256": "36b9845c3569afbf700d63dbf4e7129ded96de7e40c81a6c09412619675fe885",
+          "perTrack": [
+            362,
+            280
+          ],
+          "decoded": [
+            "4af775ff0f34bf3f4cf360f87f7c3aa14184beb4a0eb4f76a991a1cb4fc83e07",
+            "b257e32615248f516784863adc17f9c258042514e6163629da225805dcc30f8e"
+          ],
+          "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 64562 kb/s, SAR 1:1 DAR 16:9, 59.99 fps, 60 tbr, 90k tbn (default)"
+        }
+      }
+    }
+  },
+  "unitTests": {
+    "app/testDebugUnitTest": {
+      "tests": 316,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "app/testDepthLabUnitTest": {
+      "tests": 318,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "app/testReleaseUnitTest": {
+      "tests": 316,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "core/test": {
+      "tests": 657,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  },
+  "packageChecks": {
+    "regular": {
+      "installed": {
+        "rows": [
+          {
+            "cpuUs": 90.7255472,
+            "wallUs": 90.9637084,
+            "count": 25000
+          },
+          {
+            "cpuUs": 68.2057492,
+            "wallUs": 68.3733752,
+            "count": 25000
+          },
+          {
+            "cpuUs": 64.540002,
+            "wallUs": 64.6814372,
+            "count": 25000
+          },
+          {
+            "cpuUs": 61.4784556,
+            "wallUs": 61.6102916,
+            "count": 25000
+          },
+          {
+            "cpuUs": 60.5811476,
+            "wallUs": 60.7059792,
+            "count": 25000
+          },
+          {
+            "cpuUs": 59.5576632,
+            "wallUs": 59.6849164,
+            "count": 25000
+          }
+        ],
+        "cases": 756,
+        "settingsHash": "3126de1090b9b6f22d6fde1de83a60d8df26660066da6975c8c3b764826a0c63",
+        "apkSha256": "e134776520fc39a6f5c0c18162909bf88cda10ba606a22e3fe7d7713b4e4ad0f",
+        "reorderedAvcStereoJoin": "java.lang.IllegalStateException: video/avc sample 2 has PTS 66666, expected 33333"
+      },
+      "candidate": {
+        "rows": [
+          {
+            "cpuUs": 1.449708,
+            "wallUs": 1.4731668,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.3175208,
+            "wallUs": 1.3194164,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.3230624,
+            "wallUs": 1.3308124,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.3225412,
+            "wallUs": 1.325,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.3239792,
+            "wallUs": 1.3268752,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.3208128,
+            "wallUs": 1.3226876,
+            "count": 25000
+          }
+        ],
+        "cases": 756,
+        "settingsHash": "3126de1090b9b6f22d6fde1de83a60d8df26660066da6975c8c3b764826a0c63",
+        "apkSha256": "7fbb6071abbb369bab7a1b53e787f292a63333adba717344cda2d07758a6d15d",
+        "reorderedAvcStereoJoin": "passed"
+      },
+      "originalApkPrefsAndCalibrationRestored": true
+    },
+    "lab": {
+      "installed": {
+        "rows": [
+          {
+            "cpuUs": 89.3211252,
+            "wallUs": 89.5776876,
+            "count": 25000
+          },
+          {
+            "cpuUs": 66.1746268,
+            "wallUs": 66.3559376,
+            "count": 25000
+          },
+          {
+            "cpuUs": 62.7424784,
+            "wallUs": 62.9195208,
+            "count": 25000
+          },
+          {
+            "cpuUs": 61.2172516,
+            "wallUs": 61.3902708,
+            "count": 25000
+          },
+          {
+            "cpuUs": 60.461812,
+            "wallUs": 60.613646,
+            "count": 25000
+          },
+          {
+            "cpuUs": 60.0458368,
+            "wallUs": 60.212604,
+            "count": 25000
+          }
+        ],
+        "cases": 756,
+        "settingsHash": "3126de1090b9b6f22d6fde1de83a60d8df26660066da6975c8c3b764826a0c63",
+        "apkSha256": "95eea5d75212deb3cda46058a21648632a91e65e7d816391953ac6e54d1d5ed1",
+        "reorderedAvcStereoJoin": "java.lang.IllegalStateException: video/avc sample 2 has PTS 66666, expected 33333"
+      },
+      "candidate": {
+        "rows": [
+          {
+            "cpuUs": 1.1672712,
+            "wallUs": 1.1806044,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.0436252,
+            "wallUs": 1.0473124,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.0427496,
+            "wallUs": 1.04475,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.0409168,
+            "wallUs": 1.0412708,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.0424372,
+            "wallUs": 1.0444792,
+            "count": 25000
+          },
+          {
+            "cpuUs": 1.0460624,
+            "wallUs": 1.0536668,
+            "count": 25000
+          }
+        ],
+        "cases": 756,
+        "settingsHash": "3126de1090b9b6f22d6fde1de83a60d8df26660066da6975c8c3b764826a0c63",
+        "apkSha256": "2df560ecd64d911766aabbd62c6529deb2011976ecf12557b48e7818eda2c166",
+        "reorderedAvcStereoJoin": "passed"
+      },
+      "originalApkPrefsAndCalibrationRestored": true
+    }
+  }
+}

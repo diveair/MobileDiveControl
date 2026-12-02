@@ -59,8 +59,8 @@ class VacuumMenuInstrumentation : Instrumentation() {
             if (isolatedStandbyRun) {
                 checkStandby(screen)
                 checkMenuShutOff(screen)
-                result.putString("standby", "Vacuum Released > Shut Down showed the instruction until the next MENU/OK press, went black after three seconds, and woke on reconnect.")
-                result.putString("menuShutOff", "One MENU/OK packet cleared the instruction after three seconds with the link still up. Reconnecting restored the camera.")
+                result.putString("standby", "Vacuum Released > Shut Down kept the instruction until the housing disconnected and woke on reconnect.")
+                result.putString("menuShutOff", "Modes > Shut Off kept the instruction past three seconds while connected, went black on disconnect, and restored the camera on reconnect.")
             }
             var now = pressureMonotonicMs()
             var displayed: Banner? = null
@@ -552,6 +552,8 @@ class VacuumMenuInstrumentation : Instrumentation() {
         SystemClock.sleep(2_400)
         runOnMainSync { check(vm.state.value.shutOffPrompt is ShutOffPrompt.MenuPressed) }
         SystemClock.sleep(850)
+        findText(instruction)
+        runOnMainSync { vm.simulateHousingLink() }
         waitForIdleSync()
         runOnMainSync {
             check(vm.state.value.housingStandby)
@@ -563,7 +565,6 @@ class VacuumMenuInstrumentation : Instrumentation() {
             check(black.getPixel(black.width * x / 9, black.height * y / 9) == android.graphics.Color.BLACK)
         black.recycle()
         runOnMainSync {
-            vm.simulateHousingLink() // end this connection
             check(vm.state.value.housingStandby)
             vm.simulateHousingLink() // new connection reaches Ready
             check(!vm.state.value.housingStandby)
@@ -599,8 +600,11 @@ class VacuumMenuInstrumentation : Instrumentation() {
             check(screen.window.attributes.screenBrightness == android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
         }
         SystemClock.sleep(850)
+        findText(instruction)
         runOnMainSync {
             check(vm.state.value.bleConnectionState == BleConnectionState.Ready)
+            check(vm.state.value.shutOffPrompt is ShutOffPrompt.MenuPressed)
+            vm.simulateHousingLink()
             check(vm.state.value.housingStandby && vm.state.value.shutOffPrompt == null)
         }
         waitForIdleSync()
@@ -610,7 +614,6 @@ class VacuumMenuInstrumentation : Instrumentation() {
         }
         check(uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(instruction).orEmpty().none { it.isVisibleToUser })
         runOnMainSync {
-            vm.simulateHousingLink()
             check(vm.state.value.housingStandby && vm.state.value.shutOffPrompt == null)
             vm.simulateHousingLink()
             check(!vm.state.value.housingStandby)

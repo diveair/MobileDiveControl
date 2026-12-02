@@ -66,6 +66,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -106,6 +107,7 @@ import com.mobiledivecontrol.core.CameraModeProfile
 import com.mobiledivecontrol.core.CameraSettingKind
 import com.mobiledivecontrol.core.CameraSettingSpec
 import com.mobiledivecontrol.core.CameraState
+import com.mobiledivecontrol.core.idleScreenDimEnabled
 import com.mobiledivecontrol.core.CameraUiZone
 import com.mobiledivecontrol.core.FocusCurveMode
 import com.mobiledivecontrol.core.PlatformEffect
@@ -153,6 +155,7 @@ fun CameraShellScreen(
     compassReadings: StateFlow<CompassReading>,
     warningMessage: String? = null,
     modifier: Modifier = Modifier,
+    readCameraState: (() -> CameraState)? = null,
 ) {
     val menuBounds = com.mobiledivecontrol.ui.LocalCameraMenuBounds.current
     val settings = CameraCatalog.settingsFor(cameraState.activeMode, cameraState.deviceVariant)
@@ -171,6 +174,7 @@ fun CameraShellScreen(
                 onEffectsConsumed = onEffectsConsumed,
                 onDetectedLenses = onDetectedLenses,
                 onCapabilities = onCapabilities,
+                readCameraState = readCameraState,
                 onMeteredExposure = onMeteredExposure,
                 onPointingGesture = onPointingGesture,
                 onCameraCommand = onCameraCommand,
@@ -1528,7 +1532,9 @@ private fun RightModeRail(
                         .padding(horizontal = 10.dp, vertical = if (selected) 10.dp else 8.dp),
                 ) {
                     Text(
-                        text = entry.label,
+                        text = if (indexed.index == CameraCatalog.IDLE_DIM_RAIL_INDEX)
+                            "${entry.label} · ${if (cameraState.idleScreenDimEnabled) "1 min" else "Off"}"
+                        else entry.label,
                         color = if (indexed.index == CameraCatalog.VACUUM_RAIL_INDEX) Color.Yellow
                             else if (selected) DiveColors.TextPrimary else DiveColors.TextSecondary,
                         style = MaterialTheme.typography.bodyMedium,
@@ -2849,8 +2855,7 @@ private fun RecordingBadge(
     modifier: Modifier = Modifier,
 ) {
     AnimatedVisibility(visible = visible, enter = fadeIn(), exit = fadeOut(), modifier = modifier) {
-        val durationMs by RecordingClock.durationMs
-        val seconds = durationMs / 1000
+        val seconds by remember { derivedStateOf { RecordingClock.durationMs.value / 1_000L } }
         val clock = "%d:%02d".format(seconds / 60, seconds % 60)
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -2885,8 +2890,8 @@ private fun HyperlapseRecordingBadge(
     modifier: Modifier = Modifier,
 ) {
     AnimatedVisibility(visible = visible, enter = fadeIn(), exit = fadeOut(), modifier = modifier) {
-        val elapsedMs by RecordingClock.durationMs
-        val outputMs by RecordingClock.playbackDurationMs
+        val elapsedSeconds by remember { derivedStateOf { RecordingClock.durationMs.value / 1_000L } }
+        val outputSeconds by remember { derivedStateOf { RecordingClock.playbackDurationMs.value / 1_000L } }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -2894,7 +2899,7 @@ private fun HyperlapseRecordingBadge(
                 .padding(horizontal = 14.dp, vertical = 7.dp),
         ) {
             Text(
-                text = "${hyperlapseClockText(outputMs)} (${hyperlapseClockText(elapsedMs)})",
+                text = "${formatHyperlapseSeconds(outputSeconds)} (${formatHyperlapseSeconds(elapsedSeconds)})",
                 color = DiveColors.TextPrimary,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
@@ -2903,8 +2908,8 @@ private fun HyperlapseRecordingBadge(
     }
 }
 
-internal fun hyperlapseClockText(durationMs: Long): String {
-    val seconds = durationMs.coerceAtLeast(0L) / 1_000L
+internal fun formatHyperlapseSeconds(elapsedSeconds: Long): String {
+    val seconds = elapsedSeconds.coerceAtLeast(0L)
     return "%02d:%02d:%02d".format(
         seconds / 3_600L,
         (seconds / 60L) % 60L,

@@ -32,10 +32,25 @@ class ControlCore(
     private var reconnectAttempt: Int = 0
     private val onScreenButtonNormalizer = ButtonEventNormalizer()
 
-    fun expireShutOffPrompt(prompt: ShutOffPrompt.MenuPressed): ProcessingOutcome {
-        if (state.shutOffPrompt !== prompt) return ProcessingOutcome(state)
-        return commitReduction(state, Reduction(state.copy(shutOffPrompt = null)),
-            "shut_off_prompt_elapsed", "standby", clock.instant(), System.nanoTime())
+    fun wakeFromStandbyScreen(): ProcessingOutcome {
+        if (!state.housingStandby || state.shutOffPrompt != null) return ProcessingOutcome(state)
+        return commitReduction(state, resumeStandby(housingWake = false),
+            "standby_screen_tap", "standby", clock.instant(), System.nanoTime())
+    }
+
+    private fun resumeStandby(housingWake: Boolean): Reduction {
+        val safety = reducer.safetyAfterTelemetryGap(state)
+        val memory = safety.sealMonitor
+        // A screen tap can restore the camera, but only the housing can confirm its own wake.
+        return Reduction(state.copy(housingStandby = false, shutOffPrompt = null,
+            waterPressureTelemetry = null, barometricPressureTelemetry = null,
+            safety = safety.copy(sealState = SealState.Unknown, checkDismissed = false,
+                waterPressureKpa = null, barometricPressureKpa = null, coverOpen = null,
+                vacuumReleasedPrompt = !housingWake && safety.vacuumReleasedPrompt,
+                vacuumReleaseDisconnectObserved = !housingWake && safety.vacuumReleaseDisconnectObserved,
+                sealMonitor = memory.copy(snapshot = memory.snapshot ?: memory.last, last = null,
+                    depthPacket = null, surfaceSamples = 0, confirmedRelease = !housingWake && memory.confirmedRelease,
+                    releaseQuestion = !housingWake && memory.releaseQuestion))))
     }
 
     fun handleButtonPayload(
@@ -159,27 +174,21 @@ class ControlCore(
         if (state.shutOffPrompt == ShutOffPrompt.AwaitingPress && state.housingStandby &&
             state.housing.inputEnabled && source == SensorPacketSource.Notification &&
             accepted.event == HousingButtonEvent.Ok && accepted.repeatCount == 0) {
-            val prompt = ShutOffPrompt.MenuPressed(receivedAtMonotonicMs + 3_000L)
+            val prompt = ShutOffPrompt.MenuPressed(receivedAtMonotonicMs)
             return commitReduction(previousState, Reduction(state.copy(shutOffPrompt = prompt)),
                 "housing_standby_ok", "button_packet", receivedAt, startedNanos)
         }
 
-        if (state.housingStandby && state.shutOffPrompt == null &&
+        val prompt = state.shutOffPrompt
+        if (state.housingStandby &&
             source == SensorPacketSource.Notification &&
             accepted.event == HousingButtonEvent.Shutter && accepted.repeatCount == 0 &&
-            state.bleConnectionState == BleConnectionState.Ready) {
+            state.housing.inputEnabled && (prompt == null || (prompt is ShutOffPrompt.MenuPressed &&
+                receivedAtMonotonicMs - prompt.pressedAtMonotonicMs >= 3_000L))) {
             // Some firmware wakes the controls on the existing GATT connection. Consume the
             // power press, including repeats, before camera routing and revalidate both sensors.
             buttonNormalizer.suppressRepeatsOfLastPress()
-            val safety = reducer.safetyAfterTelemetryGap(state)
-            val memory = safety.sealMonitor
-            return commitReduction(previousState, Reduction(state.copy(housingStandby = false, shutOffPrompt = null,
-                waterPressureTelemetry = null, barometricPressureTelemetry = null,
-                safety = safety.copy(sealState = SealState.Unknown, checkDismissed = false,
-                    waterPressureKpa = null, barometricPressureKpa = null, coverOpen = null,
-                    vacuumReleasedPrompt = false, vacuumReleaseDisconnectObserved = false,
-                    sealMonitor = memory.copy(snapshot = memory.snapshot ?: memory.last, last = null,
-                        depthPacket = null, surfaceSamples = 0, confirmedRelease = false, releaseQuestion = false)))),
+            return commitReduction(previousState, resumeStandby(housingWake = true),
                 "housing_standby_shutter", "button_packet", receivedAt, startedNanos)
         }
 
@@ -188,6 +197,8 @@ class ControlCore(
             housing = state.housing.copy(
                 lastButton = accepted.event,
                 lastRawButton = decoded.rawValue,
+                lastButtonAtMs = if (source != SensorPacketSource.Read && accepted.event !is HousingButtonEvent.Unknown &&
+                    state.camera.idleScreenDimEnabled) receivedAtMonotonicMs else state.housing.lastButtonAtMs,
             ),
         )
 

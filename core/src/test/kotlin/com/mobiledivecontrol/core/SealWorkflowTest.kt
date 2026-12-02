@@ -380,7 +380,7 @@ class SealWorkflowTest {
         assertTrue(core.state.safety.leakMonitoringElapsedMs in 0..4_000L)
     }
 
-    @Test fun `Modes Shut Off uses the first real OK deadline and stays asleep until genuine same-link wake`() {
+    @Test fun `Modes Shut Off keeps its instruction while connected and consumes a genuine same-link wake`() {
         verifiedSurfaceHold()
         val original = core.state.camera.activeMode
         repeat(2) {
@@ -404,14 +404,14 @@ class SealWorkflowTest {
         assertEquals(ShutOffPrompt.AwaitingPress, core.state.shutOffPrompt)
         button(0x50)
         val prompt = assertIs<ShutOffPrompt.MenuPressed>(core.state.shutOffPrompt)
-        assertEquals(now + 3_000L, prompt.hideAtMonotonicMs)
+        assertEquals(now, prompt.pressedAtMonotonicMs)
         button(0x20, 500)
         assertTrue(core.state.housingStandby)
         repeat(24) { button(0x50, 100) }
         assertSame(prompt, core.state.shutOffPrompt)
-        now += 100
-        core.expireShutOffPrompt(prompt)
-        assertNull(core.state.shutOffPrompt)
+        now += 35_000L
+        core.tickDiveProfile(now)
+        assertSame(prompt, core.state.shutOffPrompt)
         assertTrue(core.state.housingStandby)
         assertTrue(button(0x20).effects.isEmpty())
         assertFalse(core.state.housingStandby)
@@ -423,6 +423,44 @@ class SealWorkflowTest {
         assertTrue(monitor.incidents.isEmpty())
         core.dispatch(CameraCommand.OpenModeRail)
         assertEquals(CameraRailAction.TrackHeading, core.state.camera.primaryHighlightedEntry.action)
+    }
+
+    @Test fun `shut off while observing an existing vacuum never fabricates an interrupted test`() {
+        surface()
+        core.updateSensor(SensorUpdate.CoverState(false))
+        repeat(6) { sample(baro = 80.5) }
+        assertTrue(core.state.safety.adoptedHold)
+        assertTrue(core.state.safety.sealConfidence < SealConfidence.ManufacturerMinimum)
+        assertNotNull(core.state.safety.leakMonitoringStartedAtEpochMs)
+        core.dispatch(CameraCommand.OpenModeRail)
+        val standby = core.dispatch(CameraCommand.ActivateModeRailEntry(CameraCatalog.SHUT_OFF_RAIL_INDEX))
+        assertTrue(standby.state.housingStandby)
+        assertEquals(Verification.Idle, standby.state.safety.sealMonitor.verification)
+        assertTrue(standby.effects.isEmpty())
+        assertTrue(core.wakeFromStandbyScreen().state.housingStandby)
+        core.advanceBle(BleSignal.Disconnect)
+        core.advanceBle(BleSignal.Ready)
+        repeat(4) { sample(baro = 80.5) }
+        assertFalse(core.state.housingStandby)
+        assertEquals(Verification.Idle, monitor.verification)
+        assertTrue(monitor.incidents.isEmpty())
+        assertNotEquals(Banner.B19, monitor.banner)
+    }
+
+    @Test fun `tap on black standby restores the camera without confirming housing or seal`() {
+        val asleep = AppState(housingStandby = true, safety = SafetyState(vacuumReleasedPrompt = true,
+            sealMonitor = SealMonitor(confirmedRelease = true, verification = Verification.Interrupted,
+                incidents = setOf(SealIncident.IncompleteCheck))))
+        val restored = ControlCore(initialState = asleep)
+        val awake = restored.wakeFromStandbyScreen()
+        assertFalse(awake.state.housingStandby)
+        assertTrue(awake.effects.isEmpty())
+        assertEquals(asleep.camera, awake.state.camera)
+        assertFalse(awake.state.housing.connected)
+        assertTrue(awake.state.safety.vacuumReleasedPrompt)
+        assertTrue(awake.state.safety.sealMonitor.confirmedRelease)
+        assertEquals(Verification.Interrupted, awake.state.safety.sealMonitor.verification)
+        assertSame(awake.state, restored.wakeFromStandbyScreen().state)
     }
 
     @Test fun `menu standby interrupts pump and either countdown without passing and reconnect restores inspection`() {
@@ -458,14 +496,13 @@ class SealWorkflowTest {
                 // Repeats of the MENU/OK that selected Shut Off belong to the menu.
                 assertEquals(ShutOffPrompt.AwaitingPress, button(0x50, 60).state.shutOffPrompt)
             }
-            val pending = if (samples > 0) assertIs<ShutOffPrompt.MenuPressed>(button(0x50).state.shutOffPrompt) else null
+            if (samples > 0) assertIs<ShutOffPrompt.MenuPressed>(button(0x50).state.shutOffPrompt)
             val dropped = core.advanceBle(BleSignal.Disconnect).state
             assertNull(dropped.shutOffPrompt)
             assertTrue(dropped.housingStandby)
             core.advanceBle(BleSignal.StartScan)
             assertNull(core.state.shutOffPrompt)
             surface()
-            if (pending != null) assertSame(core.state, core.expireShutOffPrompt(pending).state)
             assertNull(core.state.shutOffPrompt)
             assertFalse(core.state.housingStandby)
             assertEquals(Banner.B19, monitor.banner)
@@ -523,9 +560,9 @@ class SealWorkflowTest {
         confirmRelease()
         button(0x50)
         val prompt = assertIs<ShutOffPrompt.MenuPressed>(button(0x50).state.shutOffPrompt)
-        assertEquals(now + 3_000L, prompt.hideAtMonotonicMs)
+        assertEquals(now, prompt.pressedAtMonotonicMs)
         now += 3_000
-        core.expireShutOffPrompt(prompt)
+        core.advanceBle(BleSignal.Degrade)
         core.handleNotificationPayload(HousingCharacteristic.ButtonEvents.shortHex, byteArrayOf(0x20), source = SensorPacketSource.Simulation)
         assertTrue(core.state.housingStandby)
         assertTrue(button(0x61).effects.isEmpty())
@@ -538,6 +575,8 @@ class SealWorkflowTest {
         assertTrue(button(0x20, delayMs = 50).effects.isEmpty())
         core.updateSensor(SensorUpdate.CoverState(true))
         repeat(2) { sample() }
+        assertEquals(Banner.B11, monitor.banner)
+        core.advanceBle(BleSignal.Ready)
         assertEquals(Banner.B03, monitor.banner)
     }
 

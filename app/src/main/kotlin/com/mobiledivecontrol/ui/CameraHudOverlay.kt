@@ -1,6 +1,7 @@
 package com.mobiledivecontrol.ui
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import com.mobiledivecontrol.ui.components.formatHeading
@@ -42,6 +44,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mobiledivecontrol.core.AppMode
+import com.mobiledivecontrol.core.stopExpanded
 import com.mobiledivecontrol.core.AppState
 import com.mobiledivecontrol.core.BleConnectionState
 import com.mobiledivecontrol.core.CameraState
@@ -246,7 +249,7 @@ fun CameraHudOverlay(
             onTopContentHeightChanged = { sealHeightPx = it },
             onCommand = onSafetyCommand,
             topPadding = sealTop,
-            coveredBackdrop = if (state.diveProfile.stopExpanded)
+            coveredBackdrop = if (state.stopExpanded)
                 com.mobiledivecontrol.ui.dive.safetyStopAccent(state.diveProfile) else null,
             modifier = Modifier.fillMaxSize(),
         )
@@ -280,85 +283,80 @@ fun CameraHudOverlay(
  */
 @Composable
 private fun TargetHeadingArrow(
-    mesh: NavigationArrowMesh,
+    liveMesh: State<NavigationArrowMesh?>,
     targetHeading: Double,
     onHeading: Boolean,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val turn = mesh.yawErrorDegrees
-    val direction = when {
-        onHeading -> "on target heading"
-        turn == null -> "target projected through camera perspective"
-        turn > 0.0 -> "turn right ${abs(turn).roundToInt()} degrees"
-        else -> "turn left ${abs(turn).roundToInt()} degrees"
-    }
     val arrowColor = if (onHeading) DiveColors.Success else DiveColors.HeadingViolet
 
-    Canvas(
+    Spacer(
         modifier = modifier
             .size(if (compact) 16.dp else 30.dp)
+            .graphicsLayer()
             .semantics {
+                val turn = liveMesh.value?.yawErrorDegrees
+                val direction = when {
+                    onHeading -> "on target heading"
+                    turn == null -> "target projected through camera perspective"
+                    turn > 0.0 -> "turn right ${abs(turn).roundToInt()} degrees"
+                    else -> "turn left ${abs(turn).roundToInt()} degrees"
+                }
                 contentDescription =
                     "Target ${targetHeading.roundToInt().mod(360)} degrees, $direction"
-            },
-    ) {
-        val scale = minOf(size.width, size.height) * 0.48f
-        fun screen(point: ProjectedArrowPoint) = Offset(
-            x = center.x + point.x.toFloat() * scale,
-            y = center.y + point.y.toFloat() * scale,
-        )
-        fun face(points: List<ProjectedArrowPoint>) = Path().apply {
-            val first = screen(points.first())
-            moveTo(first.x, first.y)
-            points.drop(1).forEach { point ->
-                val projected = screen(point)
-                lineTo(projected.x, projected.y)
             }
-            close()
-        }
-
-        // The lower silhouette and every connected perimeter wall make this a real projected
-        // prism. Drawing far walls first prevents a near wall from being covered during roll.
-        drawPath(face(mesh.lowerFace), DiveColors.DeepBlack.copy(alpha = 0.84f))
-        val wallIndices = mesh.lowerFace.indices.sortedBy { index ->
-            val next = (index + 1) % mesh.lowerFace.size
-            (mesh.lowerFace[index].y + mesh.lowerFace[next].y +
-                mesh.upperFace[index].y + mesh.upperFace[next].y) / 4.0
-        }
-        wallIndices.forEach { index ->
-            val next = (index + 1) % mesh.lowerFace.size
-            val wall = face(
-                listOf(
-                    mesh.lowerFace[index],
-                    mesh.lowerFace[next],
-                    mesh.upperFace[next],
-                    mesh.upperFace[index],
-                ),
-            )
-            drawPath(
-                wall,
-                // Solid shaded faces keep their contrast over the live camera image. Tie the
-                // shade to the physical face so depth-sort changes cannot make it flicker.
-                lerp(DiveColors.DeepBlack, arrowColor, if (index % 2 == 0) 0.48f else 0.32f),
-            )
-        }
-
-        val top = face(mesh.upperFace)
-        drawPath(
-            path = top,
-            brush = Brush.linearGradient(
-                colors = listOf(lerp(arrowColor, DiveColors.DeepBlack, 0.15f), arrowColor),
-                start = Offset(size.width * 0.18f, size.height * 0.92f),
-                end = Offset(size.width * 0.78f, size.height * 0.06f),
-            ),
-        )
-        drawPath(
-            path = top,
-            color = DiveColors.TextPrimary.copy(alpha = 0.84f),
-            style = Stroke(width = 0.8.dp.toPx()),
-        )
-    }
+            .drawWithCache {
+                val scale = minOf(size.width, size.height) * 0.48f
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                val path = Path()
+                val bottom = DiveColors.DeepBlack.copy(alpha = 0.84f)
+                val even = lerp(DiveColors.DeepBlack, arrowColor, 0.48f)
+                val odd = lerp(DiveColors.DeepBlack, arrowColor, 0.32f)
+                val outline = DiveColors.TextPrimary.copy(alpha = 0.84f)
+                val stroke = Stroke(width = 0.8.dp.toPx())
+                val top = Brush.linearGradient(
+                    colors = listOf(lerp(arrowColor, DiveColors.DeepBlack, 0.15f), arrowColor),
+                    start = Offset(size.width * 0.18f, size.height * 0.92f),
+                    end = Offset(size.width * 0.78f, size.height * 0.06f),
+                )
+                fun move(p: ProjectedArrowPoint) {
+                    path.rewind()
+                    path.moveTo(cx + p.x.toFloat() * scale, cy + p.y.toFloat() * scale)
+                }
+                fun line(p: ProjectedArrowPoint) = path.lineTo(cx + p.x.toFloat() * scale, cy + p.y.toFloat() * scale)
+                fun face(points: List<ProjectedArrowPoint>) {
+                    move(points.first())
+                    for (i in 1 until points.size) line(points[i])
+                    path.close()
+                }
+                onDrawBehind {
+                    val mesh = liveMesh.value ?: return@onDrawBehind
+                    val lower = mesh.lowerFace
+                    val upper = mesh.upperFace
+                    face(lower)
+                    drawPath(path, bottom)
+                    // Draw far walls first. Their shade belongs to the physical face through a roll.
+                    val walls = lower.indices.sortedBy { i ->
+                        val next = (i + 1) % lower.size
+                        lower[i].y + lower[next].y + upper[i].y + upper[next].y
+                    }
+                    for (i in walls) {
+                        val next = (i + 1) % lower.size
+                        move(lower[i])
+                        line(lower[next])
+                        line(upper[next])
+                        line(upper[i])
+                        path.close()
+                        drawPath(path, if (i % 2 == 0) even else odd)
+                    }
+                    face(upper)
+                    drawPath(path, top)
+                    drawPath(path, outline, style = stroke)
+                }
+            },
+    )
 }
 
 
@@ -407,14 +405,18 @@ private fun HeadingReadout(
     val headingLabel by remember(reading) { derivedStateOf {
         reading.value.headingDegrees?.let(::formatHeading)
     } }
-    // The arrow consumes the full-precision basis. With no target, only a change in the
-    // displayed bearing needs to invalidate the readout.
-    val mesh = if ((state.mode == AppMode.CameraLive || state.mode == AppMode.CameraAdjust) && targetHeading != null)
-        reading.value.cameraBasis?.let { HeadingMath.navigationArrowMesh(it, targetHeading) } else null
-    val synchronized = mesh?.yawErrorDegrees?.let { abs(it) < TARGET_HEADING_SYNC_TOLERANCE_DEGREES } == true
+    // Draw every new pose. Recompose the gauge only when its displayed values change.
+    val visibleTarget = targetHeading.takeIf { state.mode == AppMode.CameraLive || state.mode == AppMode.CameraAdjust }
+    val mesh = remember(reading, visibleTarget) { derivedStateOf {
+        if (visibleTarget == null) null else reading.value.cameraBasis?.let { HeadingMath.navigationArrowMesh(it, visibleTarget) }
+    } }
+    val hasMesh by remember(mesh) { derivedStateOf { mesh.value != null } }
+    val synchronized by remember(mesh) { derivedStateOf {
+        mesh.value?.yawErrorDegrees?.let { abs(it) < TARGET_HEADING_SYNC_TOLERANCE_DEGREES } == true
+    } }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        if (mesh != null && targetHeading != null) {
-            TargetHeadingArrow(mesh = mesh, targetHeading = targetHeading, onHeading = synchronized, compact = compact)
+        if (hasMesh && visibleTarget != null) {
+            TargetHeadingArrow(liveMesh = mesh, targetHeading = visibleTarget, onHeading = synchronized, compact = compact)
             Spacer(Modifier.height(if (compact) 1.dp else 3.dp))
         }
         OverlayPill(compact = compact) {

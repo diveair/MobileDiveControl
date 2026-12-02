@@ -32,18 +32,21 @@ class CameraThermalPolicyTest {
         assertEquals(CameraThermalLoad.Reduced, policy.update(THERMAL_STATUS_LIGHT, 0.84f, 70_000))
     }
 
-    @Test fun `warm preview renders fifteen of sixty inputs and accepts a replacement stream immediately`() {
-        var previous = 0L
-        var rendered = 0
-        for (i in 1..60) {
-            val timestamp = i * 16_666_667L
-            if (!skipWarmPreviewFrame(true, previous, timestamp)) {
-                previous = timestamp
-                rendered++
+    @Test fun `warm preview preserves native low rates and presents evenly at thirty from sixty or one twenty`() {
+        for (fps in listOf(15, 24, 25, 30, 60, 120)) {
+            var previous = 0L
+            val frames = (1..fps).filter { i ->
+                val timestamp = i * 1_000_000_000L / fps + if (i % 2 == 0) 500_000L else 0L
+                if (skipWarmPreviewFrame(true, previous, timestamp)) false else {
+                    previous = timestamp
+                    true
+                }
             }
+            assertEquals(minOf(30, fps), frames.size)
+            assertTrue(frames.zipWithNext().all { (a, b) -> b - a == maxOf(1, fps / 30) })
         }
-        assertEquals(15, rendered)
-        assertFalse(skipWarmPreviewFrame(true, previous, 1))
-        assertFalse(skipWarmPreviewFrame(false, previous, previous + 1))
+        assertTrue(skipWarmPreviewFrame(false, 100, 100))
+        assertFalse(skipWarmPreviewFrame(true, Long.MAX_VALUE, 1))
+        assertFalse(skipWarmPreviewFrame(false, 100, 101))
     }
 }

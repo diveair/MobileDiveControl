@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.mobiledivecontrol.DiveControlApp
 import com.mobiledivecontrol.core.HousingSealTransitions.Banner
 import com.mobiledivecontrol.core.Verification
+import com.mobiledivecontrol.core.stopExpanded
 import com.mobiledivecontrol.core.AppState
 import com.mobiledivecontrol.core.AppMode
 import com.mobiledivecontrol.core.BleSignal
@@ -132,6 +133,9 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     val depthUnitMetric: StateFlow<Boolean> = _depthUnitMetric.asStateFlow()
     private val controlCore = ControlCore(
         initialState = sessionStore.restoreAppState().let { restored -> restored.copy(diveProfile = restoredDiveProfile,
+            camera = restored.camera.copy(capabilities = (application as? DiveControlApp)?.phoneResolutions?.let {
+                com.mobiledivecontrol.core.CameraCapabilities(enforceResolutionList = true)
+            }),
             housingStandby = housingShutdownPrefs.getBoolean("standby", false),
             airAlerts = com.mobiledivecontrol.core.AirAlertState(settings = airAlertStore.read()),
             safety = restored.safety.copy(
@@ -145,7 +149,6 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     private val galleryRepository = GalleryRepository(application)
     private val diveApp: DiveControlApp? = application as? DiveControlApp
     private val housingLink: HousingLink? = diveApp?.housingLink
-    private var shutOffPromptTimer: Job? = null
     private val phoneBatteryMonitor = PhoneBatteryMonitor(application)
     private val vacuumStore = com.mobiledivecontrol.platform.VacuumStore(application)
     private val compassMonitor = CompassHeadingMonitor(application)
@@ -213,12 +216,14 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
      * permission prompts are held back until it finishes, so a first launch reads
      * welcome -> permissions -> insert and seal on the animated housing. Lowered by [finishWelcome].
      */
-    private val _welcomeVisible = MutableStateFlow(true)
+    private val _welcomeVisible = MutableStateFlow(!controlCore.state.housingStandby)
     val welcomeVisible: StateFlow<Boolean> = _welcomeVisible.asStateFlow()
 
     fun finishWelcome() {
         _welcomeVisible.value = false
     }
+
+    fun wakeFromStandbyScreen() = emitOutcome(controlCore.wakeFromStandbyScreen())
 
     /** Debug-build preview hook: replays the welcome card without clearing app data. */
     fun previewWelcome() {
@@ -449,7 +454,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     private fun collectHousingLink() {
         val app = diveApp ?: return
         viewModelScope.launch {
-            app.housingEventsForDisplay().collect(::applyLinkEvent)
+            app.housingEventsForDisplay(state).collect(::applyLinkEvent)
         }
     }
 
@@ -843,7 +848,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun foregroundStopOwnsOk(characteristic: String, payload: ByteArray): Boolean =
-        (_state.value.diveProfile.stopExpanded || _state.value.diveProfile.continuationPending) &&
+        (_state.value.stopExpanded || _state.value.diveProfile.continuationPending) &&
             HousingCharacteristic.from(characteristic) == HousingCharacteristic.ButtonEvents &&
             payload.size == 1 && payload[0] == 0x50.toByte()
 
@@ -1085,18 +1090,11 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
             sealStore.update(_state.value.safety.sealMonitor, outcome.state.safety.sealMonitor)
         val previousLink = _state.value.bleConnectionState
         val previousPrompt = _state.value.shutOffPrompt
+        if (standbyChanged) finishWelcome()
         _state.value = outcome.state
         val prompt = outcome.state.shutOffPrompt
-        if (previousPrompt !== prompt) {
-            shutOffPromptTimer?.cancel()
-            shutOffPromptTimer = if (prompt is ShutOffPrompt.MenuPressed) {
-                housingLink?.checkLinkAfterPowerPress()
-                viewModelScope.launch(Dispatchers.Main) {
-                    delay(prompt.hideAtMonotonicMs - pressureMonotonicMs())
-                    emitOutcome(controlCore.expireShutOffPrompt(prompt))
-                }
-            } else null
-        }
+        if (previousPrompt !== prompt && prompt is ShutOffPrompt.MenuPressed)
+            housingLink?.checkLinkAfterPowerPress()
         val stopBeforeRadioStandby = standbyChanged && sleeping && outcome.effects.any { it is PlatformEffect.ExecuteHousing }
         if (standbyChanged) {
             if (stopBeforeRadioStandby) {

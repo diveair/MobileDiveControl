@@ -1,7 +1,5 @@
 package com.mobiledivecontrol.core
 
-import kotlin.math.sqrt
-
 /** Pure thresholds for releasing a settled autofocus plane; Android wiring lives in the app. */
 object AutofocusHoldPolicy {
     /** About 5.7 degrees/second: above measured hand tremor, responsive to a slow reframe. */
@@ -24,8 +22,8 @@ object AutofocusHoldPolicy {
         HOLD_MONITOR_GRACE_MS + HOLD_MONITOR_INTERVAL_MS * SHARPNESS_RELEASE_SAMPLES
 
     fun isIntentionalCameraMotion(x: Float, y: Float, z: Float): Boolean {
-        val angularSpeed = sqrt((x * x + y * y + z * z).toDouble())
-        return angularSpeed >= MOTION_THRESHOLD_RADIANS_PER_SECOND
+        val speedSquared = (x * x + y * y + z * z).toDouble()
+        return speedSquared >= MOTION_THRESHOLD_RADIANS_PER_SECOND * MOTION_THRESHOLD_RADIANS_PER_SECOND
     }
 
     fun isSustainedFocusLossSample(baseline: Double, current: Double): Boolean =

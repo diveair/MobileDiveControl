@@ -92,6 +92,7 @@ fun DiveControlScreen(
     onWelcomeFinished: () -> Unit = {},
     bluetoothEnabled: Boolean = true,
     modifier: Modifier = Modifier,
+    readCameraState: (() -> com.mobiledivecontrol.core.CameraState)? = null,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         DiveControlContent(
@@ -104,6 +105,7 @@ fun DiveControlScreen(
             onEffectsConsumed = onEffectsConsumed,
             onDetectedLenses = onDetectedLenses,
             onCapabilities = onCapabilities,
+            readCameraState = readCameraState,
             onMeteredExposure = onMeteredExposure,
             onPointingGesture = onPointingGesture,
             compassReadings = compassReadings,
@@ -192,6 +194,7 @@ private fun DiveControlContent(
     onDiveSettingsCommand: (com.mobiledivecontrol.core.DiveSettingsCommand) -> Unit,
     onSafetyCommand: (com.mobiledivecontrol.core.SafetyCommand) -> Unit,
     bluetoothEnabled: Boolean = true,
+    readCameraState: (() -> com.mobiledivecontrol.core.CameraState)? = null,
 ) {
     val liveWaterPressure = com.mobiledivecontrol.ui.components.rememberLivePressure(
         state.safety.waterPressureKpa, state.waterPressureTelemetry, state.housing.connected,
@@ -237,6 +240,7 @@ private fun DiveControlContent(
                     onEffectsConsumed = onEffectsConsumed,
                     onDetectedLenses = onDetectedLenses,
                     onCapabilities = onCapabilities,
+                    readCameraState = readCameraState,
                     onMeteredExposure = onMeteredExposure,
                     onPointingGesture = onPointingGesture,
                     onCameraCommand = onCameraCommand,

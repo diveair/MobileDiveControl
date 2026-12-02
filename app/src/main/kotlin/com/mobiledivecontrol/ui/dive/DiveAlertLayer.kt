@@ -20,7 +20,7 @@ internal val LocalAlertRecording = staticCompositionLocalOf { false }
 
 internal fun compactStopVisible(state: AppState): Boolean {
     val profile = airWarningStopProfile(state)
-    return profile.stopBannerVisible && (profile.continuationPending || airAlertVisible(state) ||
+    return state.stopBannerVisible && (profile.continuationPending || airAlertVisible(state) ||
         (profile.stopPresentation == DiveStopPresentation.Minimized && !profile.decompressionHold))
 }
 
@@ -33,7 +33,7 @@ fun DiveAlertLayer(state: AppState, useMetric: Boolean, onCommand: (DiveSettings
     val air = state.airAlerts.simulation?.air ?: state.airAlerts
     val profile = airWarningStopProfile(state)
     val compact = compactStopVisible(state)
-    if (!profile.stopBannerVisible && !airVisible) return
+    if (!state.stopBannerVisible && !airVisible) return
     CompositionLocalProvider(LocalAlertRecording provides recording) {
         Box(modifier.fillMaxSize()) {
             if (airVisible && !recording && (air.entry != null || air.buddyConfirmation)) {
@@ -42,7 +42,7 @@ fun DiveAlertLayer(state: AppState, useMetric: Boolean, onCommand: (DiveSettings
             if (compact || airVisible) {
                 Column(Modifier.fillMaxSize().padding(top = if (compact) compactTop else 0.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    if (compact) DiveStopBanner(profile, useMetric, onCommand = onCommand,
+                    if (compact) DiveStopBanner(profile, useMetric, housingConnected = state.housing.connected, onCommand = onCommand,
                         forceCompact = airVisible, recording = recording, continuationOwnsOk = state.continuationOwnsOk(),
                         modifier = Modifier.padding(horizontal = 8.dp))
                     if (airVisible) Box(Modifier.fillMaxWidth().weight(1f).padding(vertical = 8.dp),
@@ -54,7 +54,7 @@ fun DiveAlertLayer(state: AppState, useMetric: Boolean, onCommand: (DiveSettings
                     }
                 }
             } else {
-                DiveStopBanner(profile, useMetric, onCommand = onCommand, recording = recording,
+                DiveStopBanner(profile, useMetric, housingConnected = state.housing.connected, onCommand = onCommand, recording = recording,
                     modifier = Modifier.align(Alignment.Center))
             }
         }

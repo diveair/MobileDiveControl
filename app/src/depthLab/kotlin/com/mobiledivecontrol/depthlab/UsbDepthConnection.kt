@@ -16,11 +16,13 @@ import kotlin.math.ceil
 /** Connects outward to the wired adb reverse endpoint. Owns no BLE object or hardware write path. */
 internal class UsbDepthConnection(
     private val wiredAdb: () -> Boolean,
+    private val awaitConnectionAttempt: suspend () -> Unit,
     private val state: () -> AppState?,
     private val router: LabDepthRouter,
 ) {
     fun inputs() = flow<LabInput> {
         while (currentCoroutineContext().isActive) {
+            awaitConnectionAttempt()
             if (wiredAdb()) {
                 var attached = false
                 try {

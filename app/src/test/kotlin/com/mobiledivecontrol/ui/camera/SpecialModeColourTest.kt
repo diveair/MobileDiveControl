@@ -52,8 +52,8 @@ class SpecialModeColourTest {
         assertEquals(45, hyperlapseSpeedFactor("Auto", "Day", 100))
         assertEquals(15, hyperlapseSpeedFactor("Auto", "Day", 98))
         assertEquals(45, hyperlapseSpeedFactor("Auto", "Night", 10))
-        assertEquals("00:00:00", hyperlapseClockText(-1L))
-        assertEquals("01:01:01", hyperlapseClockText(3_661_999L))
+        assertEquals("00:00:00", formatHyperlapseSeconds(-1L))
+        assertEquals("01:01:01", formatHyperlapseSeconds(3_661L))
     }
 
     @Test

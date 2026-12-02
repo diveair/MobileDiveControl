@@ -237,9 +237,7 @@ internal object RecordingSessionMuxer {
         ) { "MediaStore did not create an output row" }
         try {
             resolver.openOutputStream(outputUri, "w")?.use { output ->
-                preparedFile.inputStream().buffered(COPY_BUFFER_BYTES).use { input ->
-                    input.copyTo(output, COPY_BUFFER_BYTES)
-                }
+                preparedFile.copyEncodedMediaTo(output, COPY_BUFFER_BYTES)
             } ?: error("MediaStore did not open the output stream")
             publishPendingRow(resolver, outputUri)
             outputUri
@@ -273,19 +271,19 @@ internal object RecordingSessionMuxer {
 
                 val buffer = ByteBuffer.allocateDirect(COPY_BUFFER_BYTES)
                 val bufferInfo = MediaCodec.BufferInfo()
-                val lastOutputPtsUs = mutableMapOf<Int, Long>()
                 var sessionOffsetUs = 0L
 
-                segmentFiles.forEach { file ->
-                    sessionOffsetUs += copySegment(
+                segmentFiles.forEachIndexed { index, file ->
+                    val durationUs = copySegment(
                         file = file,
                         muxer = muxer,
                         outputTracks = outputTracks,
                         buffer = buffer,
                         bufferInfo = bufferInfo,
                         sessionOffsetUs = sessionOffsetUs,
-                        lastOutputPtsUs = lastOutputPtsUs,
+                        lastSegment = index == segmentFiles.lastIndex,
                     )
+                    sessionOffsetUs = Math.addExact(sessionOffsetUs, durationUs)
                 }
                 muxer.stop()
             } finally {
@@ -303,13 +301,15 @@ internal object RecordingSessionMuxer {
         buffer: ByteBuffer,
         bufferInfo: MediaCodec.BufferInfo,
         sessionOffsetUs: Long,
-        lastOutputPtsUs: MutableMap<Int, Long>,
+        lastSegment: Boolean,
     ): Long {
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(file.absolutePath)
-            val inputToOutput = mutableMapOf<Int, Int>()
-            var declaredDurationUs = 0L
+            val inputToOutput = IntArray(extractor.trackCount) { -1 }
+            var videoTrack = -1
+            val declaredEndsUs = LongArray(extractor.trackCount)
+            var fallbackFrameUs = DEFAULT_VIDEO_FRAME_US
             for (index in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(index)
                 val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
@@ -318,41 +318,70 @@ internal object RecordingSessionMuxer {
                 validateCompatibleTrack(kind, format)
                 extractor.selectTrack(index)
                 inputToOutput[index] = outputTrack
+                if (kind == "video") {
+                    videoTrack = index
+                    if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        val rate = runCatching { format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                            .getOrElse { format.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                        if (rate.isFinite() && rate >= 1) fallbackFrameUs = (1_000_000.0 / rate).toLong().coerceAtLeast(1L)
+                    }
+                }
                 if (format.containsKey(MediaFormat.KEY_DURATION)) {
-                    declaredDurationUs = max(declaredDurationUs, format.getLong(MediaFormat.KEY_DURATION))
+                    declaredEndsUs[index] = format.getLong(MediaFormat.KEY_DURATION)
                 }
             }
-            require(inputToOutput.keys.any { index ->
-                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
-            }) { "Recording segment ${file.name} has no compatible video track" }
+            require(videoTrack >= 0) { "Recording segment ${file.name} has no compatible video track" }
 
             val firstSampleUs = extractor.sampleTime.takeIf { it >= 0L } ?: 0L
-            var greatestLocalPtsUs = 0L
+            val latestPtsUs = LongArray(extractor.trackCount) { -1L }
+            val penultimatePtsUs = LongArray(extractor.trackCount) { -1L }
             while (true) {
                 val inputTrack = extractor.sampleTrackIndex
                 if (inputTrack < 0) break
                 val outputTrack = inputToOutput[inputTrack]
-                if (outputTrack == null) {
+                check(outputTrack >= 0) { "Unselected segment track $inputTrack" }
+                val sampleTime = extractor.sampleTime
+                // An MP4 edit can leave a negative-PTS AAC priming packet before playback starts.
+                if (inputTrack != videoTrack && sampleTime < 0L) {
                     if (!extractor.advance()) break
                     continue
                 }
                 buffer.clear()
                 val size = extractor.readSampleData(buffer, 0)
                 if (size < 0) break
-                val localPtsUs = (extractor.sampleTime - firstSampleUs).coerceAtLeast(0L)
-                greatestLocalPtsUs = max(greatestLocalPtsUs, localPtsUs)
-                val requestedPtsUs = sessionOffsetUs + localPtsUs
-                val outputPtsUs = max(requestedPtsUs, (lastOutputPtsUs[outputTrack] ?: -1L) + 1L)
+                val sampleUs = sampleTime.coerceAtLeast(firstSampleUs) - firstSampleUs
+                val previousUs = latestPtsUs[inputTrack]
+                // The extractor delivers encoded video in decode order. Its B-frame PTS can
+                // legitimately go backwards. AAC timestamps still progress monotonically.
+                val localPtsUs = if (inputTrack == videoTrack || sampleUs > previousUs) sampleUs
+                    else Math.incrementExact(previousUs)
+                if (localPtsUs > previousUs) {
+                    penultimatePtsUs[inputTrack] = previousUs
+                    latestPtsUs[inputTrack] = localPtsUs
+                } else if (localPtsUs < previousUs && localPtsUs > penultimatePtsUs[inputTrack]) {
+                    penultimatePtsUs[inputTrack] = localPtsUs
+                }
+                val outputPtsUs = Math.addExact(sessionOffsetUs, localPtsUs)
                 bufferInfo.set(0, size, outputPtsUs, muxerSampleFlags(extractor.sampleFlags))
                 muxer.writeSampleData(outputTrack, buffer, bufferInfo)
-                lastOutputPtsUs[outputTrack] = outputPtsUs
                 if (!extractor.advance()) break
             }
 
-            // The format duration gives the exact encoded span on CameraX output. The sampled
-            // fallback prevents overlap if a vendor omits it and excludes time spent reviewing.
-            return max(declaredDurationUs, greatestLocalPtsUs + DEFAULT_VIDEO_FRAME_US)
-                .coerceAtLeast(1L)
+            require(latestPtsUs[videoTrack] >= 0L) { "Recording segment has no video samples" }
+            var durationUs = 0L
+            for (track in inputToOutput.indices) {
+                val last = latestPtsUs[track]
+                if (last < 0L) continue
+                val previous = penultimatePtsUs[track]
+                val end = declaredEndsUs[track].takeIf { it > last }
+                    ?: Math.addExact(last, if (previous >= 0L) last - previous else fallbackFrameUs)
+                durationUs = max(durationUs, end)
+                if (lastSegment) {
+                    bufferInfo.set(0, 0, Math.addExact(sessionOffsetUs, end), MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    muxer.writeSampleData(inputToOutput[track], buffer, bufferInfo)
+                }
+            }
+            return durationUs
         } finally {
             extractor.release()
         }

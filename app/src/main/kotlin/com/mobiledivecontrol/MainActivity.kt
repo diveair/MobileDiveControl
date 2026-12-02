@@ -9,9 +9,11 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,6 +21,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -30,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -49,10 +53,15 @@ import com.mobiledivecontrol.theme.DiveControlTheme
 import com.mobiledivecontrol.testing.CameraStressTestRunner
 import com.mobiledivecontrol.ui.DebugSimulationPanel
 import com.mobiledivecontrol.ui.DiveControlScreen
+import com.mobiledivecontrol.core.AppMode
+import com.mobiledivecontrol.core.idleScreenDimEnabled
+import com.mobiledivecontrol.ui.camera.IDLE_TOUCH_HELD
+import com.mobiledivecontrol.ui.camera.IdleScreenDim
 import com.mobiledivecontrol.viewmodel.DiveViewModel
 import com.mobiledivecontrol.viewmodel.RuntimePermissionNeed
 import com.mobiledivecontrol.viewmodel.RuntimePermissionRequest
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 
 /**
  * Single-activity architecture — full-screen, immersive, landscape.
@@ -64,6 +73,35 @@ import androidx.compose.ui.Modifier
  * 4. Lock to landscape (set in manifest)
  */
 class MainActivity : ComponentActivity() {
+    private val idleInput = mutableLongStateOf(0L)
+    private var touchHeld = false
+
+    private fun noteIdleInput() {
+        if (idleInput.longValue == IDLE_TOUCH_HELD ||
+            (::diveViewModel.isInitialized && diveViewModel.state.value.camera.idleScreenDimEnabled)
+        ) {
+            idleInput.longValue = if (touchHeld) IDLE_TOUCH_HELD else SystemClock.uptimeMillis()
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchHeld = true
+                noteIdleInput()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touchHeld = false
+                noteIdleInput()
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (!touchHeld) noteIdleInput()
+    }
 
     private var cameraPermissionGranted by mutableStateOf(false)
     private var microphonePermissionGranted by mutableStateOf(false)
@@ -167,7 +205,13 @@ class MainActivity : ComponentActivity() {
 
         diveViewModel = ViewModelProvider(this)[DiveViewModel::class.java]
         lifecycleScope.launch {
+            var lastStandby: Boolean? = null
             diveViewModel.state.map { it.housingStandby to (it.shutOffPrompt != null) }.distinctUntilChanged().collect { (sleeping, instructionVisible) ->
+                if (Build.VERSION.SDK_INT >= 31 && lastStandby != sleeping) {
+                    // Android draws its starting window before a recreated process can read standby.
+                    splashScreen.setSplashScreenTheme(if (sleeping) R.style.Theme_DiveControl_Standby else android.content.res.Resources.ID_NULL)
+                    lastStandby = sleeping
+                }
                 if (sleeping) onSkyGuideSelectionChanged(false)
                 // The black standby surface stays in the foreground. A screen timeout here
                 // would leave the diver behind the keyguard on housing reconnect.
@@ -195,7 +239,10 @@ class MainActivity : ComponentActivity() {
                         viewModel.advanceBle(com.mobiledivecontrol.core.BleSignal.Fail)
                     }
                 }
-                Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black),
+                val wakeOnTap = if (state.shutOffPrompt == null) Modifier.pointerInput(viewModel) {
+                    detectTapGestures { viewModel.wakeFromStandbyScreen() }
+                } else Modifier
+                Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black).then(wakeOnTap),
                     contentAlignment = androidx.compose.ui.Alignment.Center) {
                     if (state.shutOffPrompt != null) {
                         DiveControlTheme {
@@ -429,6 +476,7 @@ class MainActivity : ComponentActivity() {
                                     com.mobiledivecontrol.core.CameraCommand.UpdateDetectedLenses(lenses)
                                 )
                             },
+                            readCameraState = { viewModel.state.value.camera },
                             onCapabilities = { caps ->
                                 viewModel.dispatch(
                                     com.mobiledivecontrol.core.CameraCommand.UpdateCameraCapabilities(caps)
@@ -465,6 +513,12 @@ class MainActivity : ComponentActivity() {
 
                         // Debug simulation panel (tap 🐛 on the right edge)
                         DebugSimulationPanel(viewModel = viewModel)
+                        if (!state.camera.recording && !state.camera.recordingPaused &&
+                            cameraPermissionGranted && state.camera.idleScreenDimEnabled &&
+                            (state.mode == AppMode.CameraLive || state.mode == AppMode.CameraAdjust)
+                        ) {
+                            IdleScreenDim(this@MainActivity, idleInput, state.housing.lastButtonAtMs)
+                        }
                     }
                 }
             }
@@ -486,6 +540,8 @@ class MainActivity : ComponentActivity() {
     private var bluetoothStateRefresh: (() -> Unit)? = null
 
     override fun onStop() {
+        touchHeld = false
+        if (idleInput.longValue == IDLE_TOUCH_HELD) noteIdleInput()
         diveViewModel.interruptSurfaceTest()
         diveViewModel.flushCameraSettings()
         super.onStop()

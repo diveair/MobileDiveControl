@@ -12,6 +12,8 @@ import com.mobiledivecontrol.platform.ble.HousingLink
 import com.mobiledivecontrol.platform.ble.HousingStore
 import com.mobiledivecontrol.platform.ble.HousingLinkEvent
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import com.mobiledivecontrol.core.AppState
 import kotlinx.coroutines.flow.onSubscription
 
 /**
@@ -25,6 +27,9 @@ import kotlinx.coroutines.flow.onSubscription
  * driven by a fake transport in a JVM test without an Android radio.
  */
 open class DiveControlApp : Application() {
+    val phoneResolutions by lazy {
+        com.mobiledivecontrol.core.PhoneCameraResolutions.forDevice(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+    }
 
     @Volatile private var pressureRecorder: PressurePacketRecorder? = null
 
@@ -43,7 +48,7 @@ open class DiveControlApp : Application() {
     val housingStore: HousingStore by lazy { HousingStore(this) }
 
     /** Subscribe first, then replay the current link so a packet cannot slip between the two. */
-    open fun housingEventsForDisplay(): Flow<HousingLinkEvent> =
+    open fun housingEventsForDisplay(state: StateFlow<AppState>): Flow<HousingLinkEvent> =
         housingLink.events.onSubscription { housingLink.snapshot().forEach { emit(it) } }
 
     val housingLink: HousingLink by lazy {

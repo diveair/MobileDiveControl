@@ -67,6 +67,7 @@ class AndroidBleTransport(
     private val reportLines = CopyOnWriteArrayList<String>()
 
     private val activeScan = AtomicReference<ScanCallback?>(null)
+    private val pendingScan = AtomicReference<CompletableDeferred<DiscoveredDevice?>?>(null)
     private val localDisconnect = AtomicBoolean(false)
     private val disconnectReported = AtomicBoolean(true)
 
@@ -78,6 +79,7 @@ class AndroidBleTransport(
     override fun setStandby(enabled: Boolean) {
         if (standby == enabled) return
         standby = enabled
+        pendingScan.get()?.complete(null)
         val client = gatt ?: return
         runCatching { client.requestConnectionPriority(if (enabled) BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER
             else BluetoothGatt.CONNECTION_PRIORITY_HIGH) }.onFailure { note("Standby radio configuration: ${it.message}") }
@@ -149,6 +151,17 @@ class AndroidBleTransport(
             return null
         }
 
+        val scanningInStandby = standby
+        // An already-connected housing may stop advertising while another client holds GATT.
+        if (!scanningInStandby && preferredAddress != null && hasConnectPermission()) {
+            val connected = try {
+                bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT)?.any {
+                    it.address.equals(preferredAddress, ignoreCase = true)
+                } == true
+            } catch (_: SecurityException) { false }
+            if (connected) return DiscoveredDevice(HousingBleProfile.advertisingName, preferredAddress)
+        }
+
         val scanner = try {
             adapter.bluetoothLeScanner
         } catch (error: SecurityException) {
@@ -176,19 +189,23 @@ class AndroidBleTransport(
         }
 
         val settings = ScanSettings.Builder()
-            .setScanMode(if (preferredAddress == null && !standby) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_LOW_POWER)
+            .setScanMode(if (preferredAddress == null && !scanningInStandby) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_LOW_POWER)
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
             .build()
 
         stopScan()
         activeScan.set(callback)
+        pendingScan.set(finished)
 
         return try {
-            val filters = if (standby) listOf(android.bluetooth.le.ScanFilter.Builder().apply {
-                if (preferredAddress != null) setDeviceAddress(preferredAddress) else setDeviceName(HousingBleProfile.advertisingName)
-            }.build()) else emptyList()
+            if (standby != scanningInStandby) return null
+            val filters = if (scanningInStandby && preferredAddress != null)
+                listOf(android.bluetooth.le.ScanFilter.Builder().setDeviceAddress(preferredAddress).build()) else emptyList()
             scanner.startScan(filters, settings, callback)
-            val found = withTimeoutOrNull(timeoutMs) { finished.await() }
+            val timeout = if (filters.isEmpty()) timeoutMs else STANDBY_SCAN_WINDOW_MS
+            val match = withTimeoutOrNull(timeout) { finished.await() }
+            if (standby != scanningInStandby) return null
+            val found = match
                 ?: candidates.values.maxByOrNull { it.rssi }
             if (found == null && !standby) reportUnmatchedScan(seen)
             found
@@ -196,6 +213,7 @@ class AndroidBleTransport(
             note("Scan denied: ${error.message}")
             null
         } finally {
+            pendingScan.compareAndSet(finished, null)
             stopScan()
         }
     }
@@ -228,8 +246,6 @@ class AndroidBleTransport(
         val address = device.address ?: return
         val name = advertisedName(result).trim()
 
-        seen[address] = "$address '${name.ifEmpty { "<no name>" }}' ${result.rssi}dBm"
-
         if (preferredAddress != null && address.equals(preferredAddress, ignoreCase = true)) {
             val known = DiscoveredDevice(
                 name = name.ifEmpty { HousingBleProfile.advertisingName },
@@ -240,6 +256,7 @@ class AndroidBleTransport(
             return
         }
 
+        if (!standby) seen[address] = "$address '${name.ifEmpty { "<no name>" }}' ${result.rssi}dBm"
         if (!matchesHousingName(name)) return
 
         val existing = candidates[address]
@@ -840,6 +857,8 @@ class AndroidBleTransport(
 
     private companion object {
         const val TAG = "HousingBle"
+        // A filtered match is delivered immediately. Renew infrequently while the housing is off.
+        const val STANDBY_SCAN_WINDOW_MS = 600_000L
 
         /** CLAUDE.md §18.4: connect attempt 10s. */
         const val CONNECT_TIMEOUT_MS = 10_000L

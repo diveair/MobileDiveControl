@@ -14,6 +14,23 @@ class DiveStopControlsTest {
     private fun AppState.heldAtTarget() = (1..5).fold(this) { s, _ -> s.sample(5.0) }
     private fun ok(state: AppState) = reducer.applyRouteDecision(state, router.route(state, HousingButtonEvent.Ok)).state
 
+    @Test fun `missing depth only displays and takes focus while the housing link is up`() {
+        val stop = started().heldAtTarget()
+        val lost = DiveProfileTracker.unavailable(stop.diveProfile)
+        for (presentation in listOf(DiveStopPresentation.Expanded, DiveStopPresentation.Minimized)) {
+            var state = stop.copy(diveProfile = lost.copy(stopPresentation = presentation))
+            for (link in listOf(BleConnectionState.Ready) + BleConnectionState.entries + BleConnectionState.Ready) {
+                state = reducer.updateBleState(state, link).state
+                val connected = link == BleConnectionState.Ready || link == BleConnectionState.Degraded
+                assertEquals(connected, state.stopBannerVisible, link.name)
+                assertEquals(connected && presentation == DiveStopPresentation.Expanded, state.stopExpanded, link.name)
+                if (!connected) assertEquals(state, reducer.reduce(state, DiveSettingsCommand.AcknowledgeStop).state)
+                assertEquals(lost.active, state.diveProfile.active)
+                assertEquals(lost.depthLossStartedMs, state.diveProfile.depthLossStartedMs)
+            }
+        }
+    }
+
     @Test fun `deep boundary pauses on steady or descent and counts on a measured ascent`() {
         val holding = started().heldAtTarget()
         var state = holding.sample(6.4)
@@ -39,9 +56,9 @@ class DiveStopControlsTest {
         assertFalse(fresh.diveProfile.continuationPending)
         val pending = fresh.sample(7.0)
         assertTrue(pending.diveProfile.continuationPending)
-        assertFalse(pending.diveProfile.stopExpanded)
-        assertFalse(ok(pending).diveProfile.stopBannerVisible)
-        assertTrue(ok(pending).sample(5.5).diveProfile.stopExpanded)
+        assertFalse(pending.stopExpanded)
+        assertFalse(ok(pending).stopBannerVisible)
+        assertTrue(ok(pending).sample(5.5).stopExpanded)
     }
 
     @Test fun `continuation starts at seven metres and keeps one confirmation per excursion`() {
@@ -172,7 +189,7 @@ class DiveStopControlsTest {
         assertEquals(DiveStopPresentation.Minimized, minimized.diveProfile.stopPresentation)
         assertEquals(state.diveProfile.active, minimized.diveProfile.active)
         assertEquals(state.safety, minimized.safety)
-        assertFalse(minimized.diveProfile.stopExpanded)
+        assertFalse(minimized.stopExpanded)
         assertTrue(minimized.diveProfile.stopActive)
     }
 
@@ -204,7 +221,7 @@ class DiveStopControlsTest {
         var state = ok(started())
         repeat(180) { state = state.sample(5.0) }
         assertEquals(DiveStopPhase.Complete, state.diveProfile.active!!.phase)
-        assertTrue(state.diveProfile.stopExpanded)
+        assertTrue(state.stopExpanded)
         assertFalse(state.diveProfile.stopActive)
         val closed = ok(state)
         assertEquals(DiveStopPresentation.Dismissed, closed.diveProfile.stopPresentation)
@@ -221,22 +238,22 @@ class DiveStopControlsTest {
 
     @Test fun `the approach leaves the display and housing controls available until the timer starts`() {
         val deep = qualifyingDive()
-        assertFalse(deep.diveProfile.stopBannerVisible)
+        assertFalse(deep.stopBannerVisible)
         assertFalse(DiveSettingsCommand.AcknowledgeStop in router.route(deep, HousingButtonEvent.Ok).commands)
         val approaching = deep.sample(7.0)
-        assertFalse(approaching.diveProfile.stopBannerVisible)
+        assertFalse(approaching.stopBannerVisible)
         assertFalse(DiveSettingsCommand.AcknowledgeStop in router.route(approaching, HousingButtonEvent.Ok).commands)
-        assertFalse(DiveProfileTracker.unavailable(approaching.diveProfile).stopBannerVisible)
-        assertFalse(approaching.sample(6.0).diveProfile.stopBannerVisible)
+        assertFalse(DiveProfileTracker.unavailable(approaching.diveProfile).stopBannerVisible(housingConnected = true))
+        assertFalse(approaching.sample(6.0).stopBannerVisible)
         val holding = approaching.sample(5.0)
-        assertTrue(holding.diveProfile.stopExpanded)
+        assertTrue(holding.stopExpanded)
         assertEquals(DiveStopAlert.Started, holding.diveProfile.lastAlert)
         assertEquals(DiveStopPhase.Holding, holding.diveProfile.active!!.phase)
     }
 
     @Test fun `dismissal from a previous dive does not suppress the next timer`() {
         val previous = AppState(diveProfile = DiveProfileState(stopPresentation = DiveStopPresentation.Dismissed))
-        assertTrue(previous.sample(20.0).sample(7.0).sample(5.0).diveProfile.stopExpanded)
+        assertTrue(previous.sample(20.0).sample(7.0).sample(5.0).stopExpanded)
     }
 
     @Test fun `holding housing OK to minimize a stop cannot confirm a camera action underneath`() {

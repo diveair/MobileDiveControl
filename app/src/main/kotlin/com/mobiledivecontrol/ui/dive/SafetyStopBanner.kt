@@ -121,13 +121,13 @@ private fun manualStopClock(profile: DiveProfileState): String {
 @Composable
 fun DiveStopBanner(profile: DiveProfileState, useMetric: Boolean, modifier: Modifier = Modifier,
     onCommand: (DiveSettingsCommand) -> Unit = {}, forceCompact: Boolean = false, recording: Boolean = false,
-    continuationOwnsOk: Boolean = true) {
+    continuationOwnsOk: Boolean = true, housingConnected: Boolean = true) {
     val dive = profile.active ?: return
-    if (!profile.stopBannerVisible) return
+    if (!profile.stopBannerVisible(housingConnected)) return
     val badge = stopBadge(profile, dive)
     val notice = badge.notice
     val criticalAscent = notice == StopNotice.ShallowAscent
-    val compact = forceCompact || !profile.stopExpanded
+    val compact = forceCompact || !profile.stopExpanded(housingConnected)
     val target = diveDepth(dive.settings.stopDepthMeters.toDouble(), useMetric)
     val depth = profile.depthMeters?.takeIf { profile.sensorAvailable }?.let { diveDepth(it, useMetric).replace(" ", "") }
     val clock = if (notice == StopNotice.DepthLost) manualStopClock(profile) else diveTime(dive.remainingSeconds.toLong())

@@ -2,7 +2,8 @@ package com.mobiledivecontrol.ui.camera
 
 import androidx.compose.ui.draw.clipToBounds
 
-import android.view.ViewGroup
+import android.content.Context
+import android.widget.FrameLayout
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
@@ -45,6 +46,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import com.mobiledivecontrol.platform.CompassReading
 
+/** Owns one visible viewfinder. CameraX ties its TextureView listener to the PreviewView instance. */
+internal class CameraPreviewHost(context: Context) : FrameLayout(context) {
+    var target by mutableStateOf(PreviewView(context).apply {
+        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+    })
+        private set
+
+    init { addView(target) }
+
+    fun select(mode: PreviewView.ImplementationMode): PreviewView {
+        if (target.implementationMode != mode) {
+            removeView(target)
+            target = PreviewView(context).apply { implementationMode = mode }
+            addView(target)
+        }
+        return target
+    }
+}
+
 @Composable
 fun StateDrivenCameraPreview(
     lifecycleOwner: LifecycleOwner,
@@ -60,6 +80,7 @@ fun StateDrivenCameraPreview(
     onCameraCommand: ((CameraCommand) -> Unit)? = null,
     compassReadings: StateFlow<CompassReading>,
     modifier: Modifier = Modifier,
+    readCameraState: (() -> CameraState)? = null,
 ) {
     val context = LocalContext.current
     val controller = remember(context) { CameraRuntimeController(context) }
@@ -72,26 +93,8 @@ fun StateDrivenCameraPreview(
         mutableStateOf(PreviewView.StreamState.IDLE)
     }
 
-    // Keep one PreviewView for the controller's whole lifetime. Re-keying this object when
-    // entering or leaving Panorama disposed the controller, unbound CameraX, released the GL
-    // processor, and immediately attached it again while old surface callbacks were still in
-    // flight. That full teardown was the repeatable Panorama-switch freeze.
-    val previewView = remember(context) {
-        PreviewView(context).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            // Keep CameraX's transformed preview as the one full-screen viewfinder in every
-            // mode. COMPATIBLE uses a TextureView, which retains the last composed frame while a
-            // genuinely different CameraX stream graph is replacing the old one. PERFORMANCE's
-            // SurfaceView clears its independent surface to black as soon as the producer is
-            // disconnected, exposing a brief black flash on every photo/video/panorama switch.
-            // The PreviewView object itself still remains stable for the controller's lifetime.
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-        }
-    }
+    val previewView = remember(context) { CameraPreviewHost(context) }
+    val presentationTarget = previewView.target
 
     DisposableEffect(lifecycleOwner, previewView) {
         cameraReady = false
@@ -104,6 +107,7 @@ fun StateDrivenCameraPreview(
             },
             onDetectedLenses = onDetectedLenses,
             onCapabilities = onCapabilities,
+            readCameraState = readCameraState,
             onMeteredExposure = onMeteredExposure,
             onPointingGesture = onPointingGesture,
             onCameraCommand = onCameraCommand,
@@ -136,18 +140,18 @@ fun StateDrivenCameraPreview(
         }
     }
 
-    DisposableEffect(lifecycleOwner, previewView) {
+    DisposableEffect(lifecycleOwner, presentationTarget) {
         val observer = Observer<PreviewView.StreamState> { state ->
             previewStreamState = state
             if (state == PreviewView.StreamState.STREAMING) cameraReady = true
         }
-        previewView.previewStreamState.observe(lifecycleOwner, observer)
+        presentationTarget.previewStreamState.observe(lifecycleOwner, observer)
         onDispose {
-            previewView.previewStreamState.removeObserver(observer)
+            presentationTarget.previewStreamState.removeObserver(observer)
         }
     }
 
-    LaunchedEffect(previewStreamState, awaitingReplacementStream) {
+    LaunchedEffect(presentationTarget, previewStreamState, awaitingReplacementStream) {
         if (previewStreamState == PreviewView.StreamState.STREAMING &&
             !awaitingReplacementStream
         ) {
@@ -156,7 +160,7 @@ fun StateDrivenCameraPreview(
             // PreviewView only at switch time is not a guarantee: the state can arrive after the
             // surface-release callback during rapid navigation.
             kotlinx.coroutines.delay(120L)
-            previewView.bitmap?.let { lastStablePreviewFrame = it }
+            presentationTarget.bitmap?.let { lastStablePreviewFrame = it }
         }
     }
 

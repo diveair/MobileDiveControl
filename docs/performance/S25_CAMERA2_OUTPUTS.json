@@ -1,0 +1,190 @@
+{
+  "model": "SM-S931W",
+  "date": "2026-11-29",
+  "coverage": "Rear and front Camera2 IDs. JPEG and RAW widths at least 2500 px, recorder widths at least 3800 px. Both standard and maximum-resolution maps queried. Sizes are advertised inputs to capability matching.",
+  "lenses": {
+    "0": {
+      "id": "0",
+      "standardrecorder": [
+        "4080x3060",
+        "4032x1728",
+        "4000x3000",
+        "4000x2252",
+        "4000x1848",
+        "4000x1716",
+        "3840x2160"
+      ],
+      "standardformats": [
+        32,
+        256,
+        34,
+        35,
+        36,
+        38,
+        54,
+        4101
+      ],
+      "standardjpeg": [
+        "4080x3060",
+        "4032x1728",
+        "4000x3000",
+        "4000x2252",
+        "4000x1848",
+        "4000x1716",
+        "3840x2160",
+        "3648x2736",
+        "2992x2992",
+        "2560x1440"
+      ],
+      "standardraw": [
+        "4080x3060"
+      ]
+    },
+    "2": {
+      "id": "2",
+      "standardrecorder": [
+        "4000x3000",
+        "4000x2252",
+        "3840x2160"
+      ],
+      "standardformats": [
+        32,
+        256,
+        34,
+        35,
+        36,
+        37,
+        54,
+        4101
+      ],
+      "standardjpeg": [
+        "4000x3000",
+        "3648x2736",
+        "4000x2252",
+        "3840x2160",
+        "2560x1440"
+      ],
+      "standardraw": [
+        "4000x3000"
+      ]
+    },
+    "5": {
+      "id": "5",
+      "standardrecorder": [
+        "4080x3060",
+        "4080x3060",
+        "4000x3000",
+        "4000x2252",
+        "3840x2160",
+        "4000x1848",
+        "4032x1728",
+        "4000x1716"
+      ],
+      "standardformats": [
+        32,
+        256,
+        34,
+        35,
+        36,
+        38,
+        54
+      ],
+      "standardjpeg": [
+        "4080x3060",
+        "4000x3000",
+        "4000x2252",
+        "2992x2992",
+        "3840x2160",
+        "4000x1848",
+        "4032x1728",
+        "4000x1716",
+        "2560x1440"
+      ],
+      "standardraw": [
+        "4080x3060"
+      ],
+      "maximumrecorder": [],
+      "maximumformats": [
+        256,
+        34,
+        35,
+        54
+      ],
+      "maximumjpeg": [],
+      "maximumraw": []
+    },
+    "6": {
+      "id": "6",
+      "standardrecorder": [],
+      "standardformats": [
+        32,
+        256,
+        34,
+        35,
+        36,
+        37,
+        54
+      ],
+      "standardjpeg": [
+        "3648x2736",
+        "2560x1440"
+      ],
+      "standardraw": [
+        "3648x2736"
+      ]
+    },
+    "1": {
+      "id": "1",
+      "standardrecorder": [
+        "4000x3000",
+        "4000x2252",
+        "3840x2160"
+      ],
+      "standardformats": [
+        32,
+        256,
+        34,
+        35,
+        36,
+        37,
+        54,
+        4101
+      ],
+      "standardjpeg": [
+        "4000x3000",
+        "3648x2736",
+        "4000x2252",
+        "3840x2160",
+        "2736x2736",
+        "3648x2048",
+        "3648x1640",
+        "2560x1440"
+      ],
+      "standardraw": [
+        "4000x3000"
+      ]
+    },
+    "3": {
+      "id": "3",
+      "standardrecorder": [],
+      "standardformats": [
+        32,
+        256,
+        34,
+        35,
+        36,
+        37,
+        54,
+        4101
+      ],
+      "standardjpeg": [
+        "3392x2544",
+        "3392x1908",
+        "2560x1440"
+      ],
+      "standardraw": [
+        "3392x2544"
+      ]
+    }
+  }
+}

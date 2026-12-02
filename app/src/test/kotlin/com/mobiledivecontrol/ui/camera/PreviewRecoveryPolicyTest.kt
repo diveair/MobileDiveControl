@@ -8,6 +8,18 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class PreviewRecoveryPolicyTest {
+    @Test fun `Galaxy JPEG crop follows the closest advertised height for the bound lens and width`() {
+        val heights = listOf(3000, 2252, 1848, 1716)
+        assertEquals(2252, nativeJpegCropHeight(4000, 16.0 / 9, heights))
+        assertEquals(1848, nativeJpegCropHeight(4000, 19.5 / 9, heights))
+        assertEquals(4592, nativeJpegCropHeight(8160, 16.0 / 9, listOf(6120, 4592, 3768)))
+        assertEquals(2250, nativeJpegCropHeight(4000, 16.0 / 9, listOf(2252, 2250)))
+        assertEquals(null, nativeJpegCropHeight(4000, 16.0 / 9, listOf(3000, 1848)))
+        assertEquals(null, nativeJpegCropHeight(4000, 16.0 / 9, emptyList()))
+        assertEquals(null, nativeJpegCropHeight(0, 16.0 / 9, heights))
+        assertEquals(null, nativeJpegCropHeight(4000, Double.NaN, heights))
+    }
+
     @Test fun `Full FHD accepts the S24 viewport crop and rejects actual quality downgrades`() {
         val full = 2340.0 / 1080
         fun accepts(w: Int, h: Int, ratio: Double?) = boundVideoSizeSatisfiesRequest(1920, 1080, w, h, ratio)

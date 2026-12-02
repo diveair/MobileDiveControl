@@ -7,6 +7,7 @@ import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import android.util.Range
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 
@@ -22,8 +23,8 @@ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
  * [CameraControls.writeLook] through a [RequestSink], with explicit overrides for constrained high-speed sessions.
  * The catalog clips controls to the selected pipeline.
  *
- * Focus is deliberately NOT part of this file: its writers (manual focus, the wheel fast path, the
- * AF pull/hold/tracking ramp) are the field-proven reference and are called unchanged.
+ * [CameraControls.writeFocus] owns the standard focus request. Lens calibration, wheel travel
+ * and Samsung's physical-lens session parameters are resolved by the runtime.
  */
 internal interface RequestSink {
     fun <T : Any> set(key: CaptureRequest.Key<T>, value: T)
@@ -41,6 +42,13 @@ internal class Camera2RequestSink(private val builder: CaptureRequest.Builder) :
 internal class CameraXRequestSink(private val builder: CaptureRequestOptions.Builder) : RequestSink {
     override fun <T : Any> set(key: CaptureRequest.Key<T>, value: T) {
         builder.setCaptureRequestOption(key, value)
+    }
+}
+
+@ExperimentalCamera2Interop
+internal class UseCaseRequestSink(private val extender: Camera2Interop.Extender<*>) : RequestSink {
+    override fun <T : Any> set(key: CaptureRequest.Key<T>, value: T) {
+        extender.setCaptureRequestOption(key, value)
     }
 }
 
@@ -89,6 +97,23 @@ internal data class LookPlan(
 )
 
 internal object CameraControls {
+
+    fun writeFocus(
+        sink: RequestSink,
+        diopters: Float? = null,
+        disableAf: Boolean = false,
+        singleAf: Boolean = false,
+        trigger: Int? = null,
+    ) {
+        val mode = when {
+            disableAf || diopters != null -> CameraMetadata.CONTROL_AF_MODE_OFF
+            singleAf -> CameraMetadata.CONTROL_AF_MODE_AUTO
+            else -> CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        }
+        sink.set(CaptureRequest.CONTROL_AF_MODE, mode)
+        diopters?.let { sink.set(CaptureRequest.LENS_FOCUS_DISTANCE, it) }
+        trigger?.let { sink.set(CaptureRequest.CONTROL_AF_TRIGGER, it) }
+    }
 
     fun writeScene(sink: RequestSink, plan: LookPlan) {
         val mode = plan.controlMode ?: return

@@ -531,7 +531,7 @@ class HousingLink(
             }
 
             emit(HousingLinkEvent.Ble(BleSignal.StartScan))
-            val device = transport.scan(if (standby) 120_000L else SCAN_WINDOW_MS)
+            val device = transport.scan(SCAN_WINDOW_MS)
                 ?: return SessionResult(reachedReady = false, kind = SessionResult.Kind.Retry)
 
             emit(HousingLinkEvent.Ble(BleSignal.Connect))

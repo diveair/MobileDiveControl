@@ -11,6 +11,7 @@ data class CameraRailEntry(
 )
 
 enum class CameraRailAction {
+    IdleScreenDim,
     TrackHeading,
     EstablishVacuum,
     ShutOff,
@@ -65,6 +66,9 @@ object CameraCatalog {
     const val SAFETY_STOP_RAIL_INDEX = -1
     const val VACUUM_RAIL_INDEX = -2
     const val SHUT_OFF_RAIL_INDEX = -3
+    const val IDLE_DIM_RAIL_INDEX = -4
+    const val IDLE_DIM_KEY = "display.idle_dim"
+    private val idleDimEntry = CameraRailEntry("idle_dim", "Idle screen dim", action = CameraRailAction.IdleScreenDim)
     private val safetyStopEntry = CameraRailEntry("safety_stop", "Safety Stop", action = CameraRailAction.SafetyStop)
     private val vacuumEntry = CameraRailEntry("establish_vacuum", "ESTABLISH VACUUM", action = CameraRailAction.EstablishVacuum)
     private val shutOffEntry = CameraRailEntry("shut_off", "Shut Off", action = CameraRailAction.ShutOff)
@@ -73,6 +77,7 @@ object CameraCatalog {
         if (vacuumAvailable) add(IndexedValue(VACUUM_RAIL_INDEX, vacuumEntry))
         add(IndexedValue(SHUT_OFF_RAIL_INDEX, shutOffEntry))
         primaryRailEntries.forEachIndexed { index, entry ->
+            if (entry.action == CameraRailAction.Diagnostics) add(IndexedValue(IDLE_DIM_RAIL_INDEX, idleDimEntry))
             add(IndexedValue(index, entry))
             if (index == 0 && active) add(IndexedValue(SAFETY_STOP_RAIL_INDEX, safetyStopEntry))
         }
@@ -238,6 +243,10 @@ object CameraCatalog {
                 val rates = requested.filter { it in available }
                 if (rates.isNotEmpty()) put(size, rates)
             }
+            if (mode == CameraModeId.Video && caps.superSteadySupported == true && "QHD" in caps.availableVideoResolutions) {
+                val rates = caps.videoFrameRatesByResolution["QHD"].orEmpty().filter { it == 30 || it == 60 }
+                if (rates.isNotEmpty()) put("QHD", rates)
+            }
         }
     }
 
@@ -248,6 +257,7 @@ object CameraCatalog {
         val capabilities: CameraCapabilities?,
         val videoShutterCapNs: Long? = null,
         val selectedResolution: String? = null,
+        val superSteady: Boolean = false,
     )
 
     /**
@@ -308,6 +318,7 @@ object CameraCatalog {
         capabilities: CameraCapabilities?,
         videoShutterCapNs: Long? = null,
         selectedResolution: String? = null,
+        superSteady: Boolean = false,
     ): List<CameraSettingSpec> {
         val base = settingsFor(mode, variant, detectedLenses)
         if (capabilities == null && videoShutterCapNs == null) return base
@@ -321,14 +332,32 @@ object CameraCatalog {
                 capabilities,
                 videoShutterCapNs,
                 selectedResolution,
+                superSteady,
             ),
         ) {
             val modeRates = s24CaptureRates(mode, capabilities)
             val sizeSetting = base.firstOrNull { it.id.endsWith(".resolution") }
             val selectedSize = if (modeRates == null || selectedResolution in modeRates) selectedResolution
                 else sizeSetting?.defaultValue?.takeIf { it in modeRates } ?: modeRates.keys.firstOrNull()
+            val qhdRates = if (superSteady && mode == CameraModeId.Video && capabilities?.superSteadySupported == true &&
+                "QHD" in capabilities.availableVideoResolutions)
+                capabilities.videoFrameRatesByResolution["QHD"].orEmpty().filter { it == 30 || it == 60 }
+            else emptyList()
             base.mapNotNull { spec ->
-                if (modeRates != null && (spec === sizeSetting || spec.id in captureRateIds)) {
+                if (capabilities?.enforceResolutionList == true && (
+                    (spec.id.endsWith(".megapixels") && capabilities.availablePhotoResolutions.isEmpty()) ||
+                    (spec.id == "hyperlapse.resolution" && capabilities.timeLapseResolutions.isEmpty()) ||
+                    (spec.id.endsWith(".resolution") && spec.id != "hyperlapse.resolution" && capabilities.availableVideoResolutions.isEmpty())
+                )) null
+                else if (qhdRates.isNotEmpty() && spec.id == "video.resolution") {
+                    val otherSizes = if (modeRates == null) spec.options.filter { it in capabilities!!.availableVideoResolutions }
+                        else spec.options.filter { it in modeRates }
+                    val options = otherSizes + "QHD"
+                    spec.copy(options = options, defaultValue = spec.defaultValue.takeIf { it in options } ?: options.first())
+                } else if (qhdRates.isNotEmpty() && selectedResolution == "QHD" && spec.id == "video.frame_rate") {
+                    val options = qhdRates.distinct().sorted().map { "${it}fps" }
+                    spec.copy(options = options, defaultValue = options.first())
+                } else if (modeRates != null && (spec === sizeSetting || spec.id in captureRateIds)) {
                     val options = if (spec === sizeSetting) spec.options.filter { it in modeRates }
                         else modeRates[selectedSize].orEmpty().map { "${it}fps" }
                     if (options.isEmpty()) null else spec.copy(options = options,
@@ -386,6 +415,9 @@ object CameraCatalog {
         "${captureFps}fps/${frameRateLabel(playbackFps)}fps playback"
 
     private class ResolvedSettings(val camera: CameraState, val settings: List<CameraSettingSpec>) {
+        // The horizontal controls depend on this same lens, capability and settings snapshot.
+        // Live exposure readouts and cursor changes update chip values without rebuilding the row.
+        val barItems by lazy { buildSettingsBar(camera) }
         private val isoId = settings.firstOrNull { it.id.endsWith(".iso") }?.id
         // Include the graph's own keys as well as the controls: some legacy mode prefixes differ.
         private val choiceIds = buildSet {
@@ -393,6 +425,7 @@ object CameraCatalog {
             add("$prefix.lens")
             add("$prefix.resolution")
             add("$prefix.frame_rate")
+            if (camera.activeMode == CameraModeId.Video) add("video.super_steady")
             for (spec in settings) {
                 if (spec.id.endsWith(".resolution") || spec.id.endsWith(".frame_rate") ||
                     spec.id.endsWith(".log") || spec.id == isoId) add(spec.id)
@@ -411,12 +444,14 @@ object CameraCatalog {
     @Volatile private var recentResolvedSettings = emptyList<ResolvedSettings>()
 
     /** The same hardware and selection produce the same control limits for the reducer, HUD and camera. */
-    fun settingsFor(camera: CameraState): List<CameraSettingSpec> {
+    fun settingsFor(camera: CameraState): List<CameraSettingSpec> = resolvedSettings(camera).settings
+
+    private fun resolvedSettings(camera: CameraState): ResolvedSettings {
         val recent = recentResolvedSettings
-        for (entry in recent) if (entry.matches(camera)) return entry.settings
-        val settings = resolveSettings(camera)
-        recentResolvedSettings = listOf(ResolvedSettings(camera, settings)) + recent.take(7)
-        return settings
+        for (entry in recent) if (entry.matches(camera)) return entry
+        val entry = ResolvedSettings(camera, resolveSettings(camera))
+        recentResolvedSettings = listOf(entry) + recent.take(7)
+        return entry
     }
 
     private fun resolveSettings(camera: CameraState): List<CameraSettingSpec> {
@@ -427,6 +462,7 @@ object CameraCatalog {
             camera.capabilities,
             videoShutterCapNs(camera),
             selectedResolution(camera),
+            camera.activeMode == CameraModeId.Video && camera.settingValues["video.super_steady"] == "On",
         )
         val steppedSettings = settings.map { spec ->
             if (!spec.id.endsWith(".iso")) spec else {
@@ -508,8 +544,8 @@ object CameraCatalog {
         videoShutterCapNs: Long? = null,
         selectedResolution: String? = null,
     ): CameraSettingSpec? {
-        fun clip(keep: (String) -> Boolean): CameraSettingSpec? {
-            val kept = spec.options.filter(keep)
+        fun clip(options: List<String> = spec.options, keep: (String) -> Boolean): CameraSettingSpec? {
+            val kept = options.filter(keep)
             if (kept.isEmpty()) return null
             val default = if (spec.defaultValue in kept) spec.defaultValue
                 else if (spec.id == "slow_motion.frame_rate") kept.maxBy { captureFrameRateFps(it) ?: 0 }
@@ -518,7 +554,9 @@ object CameraCatalog {
         }
         return when {
             spec.id == "video.super_steady" -> if (caps?.superSteadySupported == true) spec.copy(
-                status = CameraFeatureStatus.Confirmed, note = "Samsung stabilization; requires rear FHD at 30 fps.",
+                status = CameraFeatureStatus.Confirmed, note = if ("QHD" in caps.availableVideoResolutions)
+                    "Uses the rear ultrawide camera. Available sizes and frame rates depend on the lens."
+                else "Samsung stabilization; requires rear FHD at 30 fps.",
             ) else spec
             spec.id.endsWith(".flash") && caps?.torchSupported == false -> clip { it == "Off" }
             // Keep these focus tiles reachable on fixed-focus lenses. Hyperlapse stays Fixed;
@@ -586,7 +624,7 @@ object CameraCatalog {
                 // CameraX's quality probe can report only one quality for a physical lens even
                 // though that lens exposes both 1920x1080 and 3840x2160 MediaRecorder streams.
                 // Keep the two native Hyperlapse sizes owned by the direct-recorder profile.
-                spec
+                if (caps?.enforceResolutionList == true) clip { it in caps.timeLapseResolutions } else spec
             spec.id == "slow_motion.resolution" &&
                 !caps?.availableVideoResolutions.isNullOrEmpty() -> {
                 // Include only sizes with an executable cadence in this recorder.
@@ -755,6 +793,7 @@ object CameraCatalog {
     }
 
     fun highlightedPrimaryEntry(camera: CameraState): CameraRailEntry {
+        if (camera.highlightedPrimaryIndex == IDLE_DIM_RAIL_INDEX) return idleDimEntry
         if (camera.highlightedPrimaryIndex == SHUT_OFF_RAIL_INDEX) return shutOffEntry
         if (camera.highlightedPrimaryIndex == VACUUM_RAIL_INDEX) return vacuumEntry
         if (camera.highlightedPrimaryIndex == SAFETY_STOP_RAIL_INDEX) return safetyStopEntry
@@ -844,8 +883,9 @@ object CameraCatalog {
         capabilities: CameraCapabilities? = null,
         videoShutterCapNs: Long? = null,
         selectedResolution: String? = null,
+        superSteady: Boolean = false,
     ): List<BottomBarItem> {
-        val allSettings = settingsFor(mode, variant, detectedLenses, capabilities, videoShutterCapNs, selectedResolution)
+        val allSettings = settingsFor(mode, variant, detectedLenses, capabilities, videoShutterCapNs, selectedResolution, superSteady)
 
         fun find(vararg suffixes: String): CameraSettingSpec? =
             allSettings.firstOrNull { spec -> suffixes.any { spec.id.endsWith(it) } }
@@ -1083,7 +1123,9 @@ object CameraCatalog {
     }
 
     /** The bar exactly as the reducer must see it: same lenses, same capabilities, same video clamp as the UI. */
-    fun settingsBarItems(camera: CameraState): List<BottomBarItem> = settingsBarItems(
+    fun settingsBarItems(camera: CameraState): List<BottomBarItem> = resolvedSettings(camera).barItems
+
+    private fun buildSettingsBar(camera: CameraState): List<BottomBarItem> = settingsBarItems(
         mode = camera.activeMode,
         variant = camera.deviceVariant,
         showMore = camera.showMoreSettings,
@@ -1091,6 +1133,7 @@ object CameraCatalog {
         capabilities = camera.capabilities,
         videoShutterCapNs = videoShutterCapNs(camera),
         selectedResolution = selectedResolution(camera),
+        superSteady = camera.activeMode == CameraModeId.Video && camera.settingValues["video.super_steady"] == "On",
     )
 
     private fun selectedResolution(camera: CameraState): String? {
@@ -1206,24 +1249,20 @@ object CameraCatalog {
             camera.settingValues["hyperlapse.lens"] == "0.6x"
         ) {
             "Fixed"
-        } else if (spec.id.endsWith(".manual_focus") &&
-            value.toDoubleOrNull()?.let { it.isFinite() && it in 0.0..1.0 } == true
-        ) {
-            // Focus pulls use continuous intermediate values, not only the UI's detents.
-            // Rejecting these values silently changes a manual request back to AF.
-            value
-        } else if (spec.id == "hyperlapse.manual_focus" && value !in spec.options) {
-            // Migrate the former read-only "Fixed" value to the Pro-style AF default.
-            spec.defaultValue
         } else if (spec.id.endsWith(".grid") || spec.id.endsWith(".guides")) {
             canonicalGuideValue(value)
-        } else if (spec.id.startsWith("slow_motion.") && value !in spec.options) {
-            spec.defaultValue
         } else if (spec.id == "pro_video.frame_rate" && '/' in value) {
             captureFrameRateFps(value)
                 ?.let { captureFps -> "${captureFps}fps" }
                 ?.takeIf { it in spec.options }
                 ?: spec.defaultValue
+        } else if (value == spec.defaultValue) {
+            value
+        } else if (spec.id.endsWith(".manual_focus") &&
+            value.toDoubleOrNull()?.let { it.isFinite() && it in 0.0..1.0 } == true
+        ) {
+            // Focus pulls can fall between the UI's detents.
+            value
         } else {
             value.takeIf { it in spec.options } ?: spec.defaultValue
         }
@@ -2405,15 +2444,13 @@ object CameraCatalog {
      */
     const val SHUTTER_NATIVE_MIN_NS = 83_333L
 
-    private val shutterOptions: List<String> by lazy {
-        buildList {
-            add("Auto")
-            addAll(shutterNativeLabels)
-        }.also { ladder ->
-            val nanos = ladder.drop(1).map { checkNotNull(shutterOptionNanos(it)) { "unparseable shutter label $it" } }
-            check(nanos.zipWithNext().all { (a, b) -> b > a }) { "shutter ladder not strictly increasing" }
+    private val nativeShutterNanos by lazy {
+        shutterNativeLabels.associateWith { checkNotNull(shutterOptionNanos(it)) }.also { table ->
+            check(table.values.zipWithNext().all { (a, b) -> b > a }) { "shutter ladder not strictly increasing" }
         }
     }
+
+    private val shutterOptions: List<String> by lazy { listOf("Auto") + shutterNativeLabels }
 
     /**
      * The nearest native rung label to a live metered exposure, by linear nanosecond distance —
@@ -2422,9 +2459,22 @@ object CameraCatalog {
      * manual control from Auto. [options] is the mode's CLIPPED ladder so the snap can never
      * name a rung the current mode cannot reach.
      */
-    fun nearestShutterOption(ns: Long, options: List<String>): String? =
-        options.mapNotNull { option -> shutterOptionNanos(option)?.let { option to it } }
-            .minByOrNull { (_, value) -> kotlin.math.abs(value - ns) }?.first
+    fun nearestShutterOption(ns: Long, options: List<String>): String? {
+        val target = ns.coerceAtLeast(0L)
+        val table = nativeShutterNanos
+        var best: String? = null
+        var bestDistance = Long.MAX_VALUE
+        for (option in options) {
+            if (option == "Auto") continue
+            val value = table[option] ?: shutterOptionNanos(option) ?: continue
+            val distance = kotlin.math.abs(value - target)
+            if (best == null || distance < bestDistance) {
+                best = option
+                bestDistance = distance
+            }
+        }
+        return best
+    }
 
     /**
      * The native Samsung white-balance scale, verbatim: 78 values from 2300 K through 10000 K in
@@ -2468,9 +2518,24 @@ object CameraCatalog {
      * Metered kelvin -> the nearest manual rung of the given dial, by linear kelvin distance.
      * Automatic-mode HUD readouts use this without changing the ring's selected value.
      */
-    fun nearestWhiteBalanceOption(kelvin: Int, options: List<String>): String? =
-        options.mapNotNull { option -> option.removeSuffix("K").toIntOrNull()?.let { option to it } }
-            .minByOrNull { (_, value) -> kotlin.math.abs(value - kelvin) }?.first
+    fun nearestWhiteBalanceOption(kelvin: Int, options: List<String>): String? {
+        if (options === whiteBalanceOptions) {
+            val offset = kelvin.coerceIn(WB_MIN_KELVIN, WB_MAX_KELVIN) - WB_MIN_KELVIN
+            // At an exact midpoint the first rung in the dial wins.
+            return options[(offset + (WB_KELVIN_STEP - 1) / 2) / WB_KELVIN_STEP]
+        }
+        var best: String? = null
+        var bestDistance = Long.MAX_VALUE
+        for (option in options) {
+            val value = option.removeSuffix("K").toIntOrNull() ?: continue
+            val distance = kotlin.math.abs(value.toLong() - kelvin)
+            if (distance < bestDistance) {
+                best = option
+                bestDistance = distance
+            }
+        }
+        return best
+    }
 
     /**
      * Read-only views of the four ladders, for CameraSessionStore's restore-time snapping.

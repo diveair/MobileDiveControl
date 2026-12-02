@@ -53,6 +53,8 @@ class ControlReducer(
     }
 
     private fun AppState.enterHousingStandby(): AppState = copy(
+        mode = AppMode.CameraLive,
+        camera = camera.copy(focusedZone = CameraUiZone.LiveView, settingsEditing = false),
         housingStandby = true,
         shutOffPrompt = if (housing.connected) ShutOffPrompt.AwaitingPress else null,
     )
@@ -324,20 +326,16 @@ class ControlReducer(
     }
 
     private fun reduceCamera(state: AppState, command: CameraCommand, repeatCount: Int = 0): Reduction = when (command) {
-        CameraCommand.CapturePhoto -> {
-            if (state.camera.panoramaReviewAvailable) {
+        CameraCommand.CapturePhoto -> when {
+            state.camera.panoramaReviewAvailable -> Reduction(state = state)
+            !state.permissions.camera -> warning(state, "Camera Permission: Disabled")
+            state.camera.activeMode != CameraModeId.Panorama &&
+                state.camera.capabilities?.let { it.enforceResolutionList && it.availablePhotoResolutions.isEmpty() } == true ->
                 Reduction(state = state)
-            } else {
-                val nextCamera = state.camera.copy(captureCounter = state.camera.captureCounter + 1)
-                if (!state.permissions.camera) {
-                    warning(state, "Camera Permission: Disabled")
-                } else {
-                    Reduction(
-                        state = state.copy(camera = nextCamera),
-                        effects = listOf(PlatformEffect.ExecuteCamera(command)),
-                    )
-                }
-            }
+            else -> Reduction(
+                state = state.copy(camera = state.camera.copy(captureCounter = state.camera.captureCounter + 1)),
+                effects = listOf(PlatformEffect.ExecuteCamera(command)),
+            )
         }
         CameraCommand.PanoramaReviewReady -> Reduction(
             state = state.copy(
@@ -381,6 +379,8 @@ class ControlReducer(
         CameraCommand.ToggleVideoRecording,
         CameraCommand.StartVideoRecording -> when {
             !state.permissions.camera -> warning(state, "Camera Permission: Disabled")
+            state.camera.capabilities?.enforceResolutionList == true &&
+                CameraCatalog.settingsFor(state.camera).none { it.id.endsWith(".resolution") } -> Reduction(state = state)
             CameraCatalog.s24CaptureRates(state.camera.activeMode, state.camera.capabilities)?.isEmpty() == true ->
                 warning(state, "${state.camera.activeMode.label} is unavailable on this lens. Select another lens.")
             recordingAudioRequired(state.camera) && !state.permissions.microphone ->
@@ -573,7 +573,10 @@ class ControlReducer(
         CameraCommand.NavigateDown -> navigateCameraDown(state, repeatCount)
         CameraCommand.NavigateLeft -> navigateCameraLeft(state, repeatCount)
         CameraCommand.NavigateRight -> navigateCameraRight(state, repeatCount)
-        CameraCommand.Confirm -> confirmCameraSelection(state)
+        CameraCommand.Confirm -> if (repeatCount > 0 && state.camera.focusedZone == CameraUiZone.ModeRail &&
+            state.camera.railLevel == CameraRailLevel.Primary &&
+            state.camera.highlightedPrimaryIndex == CameraCatalog.IDLE_DIM_RAIL_INDEX
+        ) Reduction(state) else confirmCameraSelection(state)
         CameraCommand.Back -> backOutCameraUi(state)
         CameraCommand.OpenModeRail -> Reduction(
             state = state.copy(
@@ -1446,12 +1449,17 @@ class ControlReducer(
     private fun activatePrimaryRailEntry(state: AppState): Reduction {
         val camera = state.camera
         val entry = camera.primaryHighlightedEntry
+        if (entry.action == CameraRailAction.IdleScreenDim) {
+            val values = if (camera.idleScreenDimEnabled) camera.settingValues - CameraCatalog.IDLE_DIM_KEY
+                else camera.settingValues + (CameraCatalog.IDLE_DIM_KEY to "1 min")
+            return Reduction(state.copy(camera = camera.copy(settingValues = values)))
+        }
         if (entry.action == CameraRailAction.ShutOff) {
             if (camera.recording || camera.panoramaReviewAvailable) return Reduction(state)
             val s = state.safety
             val checking = s.sealMonitor.verification == Verification.Testing ||
                 s.sealState == SealState.Vacuuming || s.sealState == SealState.MotorStopping ||
-                s.sealState == SealState.WaitingForCoverClosed || (s.leakMonitoringStartedAtEpochMs != null &&
+                s.sealState == SealState.WaitingForCoverClosed || (!s.adoptedHold && s.leakMonitoringStartedAtEpochMs != null &&
                     s.sealConfidence < SealConfidence.ManufacturerMinimum)
             val stopped = if (checking) reduce(state, SafetyCommand.CancelVacuumCheck) else Reduction(state)
             val safety = stopped.state.safety
@@ -1529,7 +1537,9 @@ class ControlReducer(
             state.camera.focusedZone == CameraUiZone.ModeRail && state.camera.railLevel == CameraRailLevel.Primary
         val visibleShutOff = index == CameraCatalog.SHUT_OFF_RAIL_INDEX &&
             state.camera.focusedZone == CameraUiZone.ModeRail && state.camera.railLevel == CameraRailLevel.Primary
-        if (index !in CameraCatalog.primaryRailEntries.indices && !visibleVacuum && !visibleShutOff &&
+        val visibleIdleDim = index == CameraCatalog.IDLE_DIM_RAIL_INDEX &&
+            state.camera.focusedZone == CameraUiZone.ModeRail && state.camera.railLevel == CameraRailLevel.Primary
+        if (index !in CameraCatalog.primaryRailEntries.indices && !visibleVacuum && !visibleShutOff && !visibleIdleDim &&
             !(index == CameraCatalog.SAFETY_STOP_RAIL_INDEX && state.diveProfile.stopActive)) return Reduction(state = state)
         val selectedState = state.copy(
             camera = state.camera.copy(
@@ -2332,9 +2342,14 @@ class ControlReducer(
             updatedValues = updatedValues + ("video.resolution" to "FHD") + ("video.frame_rate" to "30fps") +
                 ("video.lens" to "0.6x") + ("video.log" to "Off") + ("video.hdr" to "Off")
         }
-        if (settingId in setOf("video.lens", "video.resolution", "video.frame_rate") &&
-            ((settingId == "video.lens" && value != "0.6x") || (settingId == "video.resolution" && value != "FHD") ||
-                (settingId == "video.frame_rate" && value != "30fps"))) updatedValues = updatedValues + ("video.super_steady" to "Off")
+        if (updatedValues["video.super_steady"] == "On" && when (settingId) {
+                "video.lens" -> value != "0.6x"
+                "video.resolution" -> value != "FHD" && value != "QHD"
+                "video.frame_rate" -> value != "30fps" && (value != "60fps" ||
+                    "QHD" !in camera.capabilities?.availableVideoResolutions.orEmpty() ||
+                    60 !in camera.capabilities?.videoFrameRatesByResolution?.get(updatedValues["video.resolution"]).orEmpty())
+                else -> false
+            }) updatedValues = updatedValues + ("video.super_steady" to "Off")
         val expertLabCaptureActivated = when (settingId) {
             "expert.virtual_aperture" -> value != "F16.0"
             "expert.nd_filter" -> value != "Off"
@@ -2395,6 +2410,7 @@ class ControlReducer(
             val compatibleRates = (CameraCatalog.s24CaptureRates(camera.activeMode, camera.capabilities)
                 ?: camera.capabilities?.videoFrameRatesByResolution)?.get(value)
                 .orEmpty()
+                .let { if (settingId == "video.resolution" && value == "QHD") it.filter { rate -> rate == 30 || rate == 60 } else it }
                 .sorted()
             if (selectedFps != null && compatibleRates.isNotEmpty() && selectedFps !in compatibleRates) {
                 // Preserve the user's temporal intent where possible: take the highest rate no
@@ -2461,6 +2477,9 @@ class ControlReducer(
         if (prefix in setOf("video", "pro_video", "slow_motion") &&
             (settingId == "$prefix.frame_rate" || updatedValues["$prefix.frame_rate"] != camera.settingValues["$prefix.frame_rate"])) {
             updatedValues = updatedValues + ("$prefix.playback_fps" to CameraCatalog.MATCH_CAPTURE)
+        }
+        if (prefix == "video" && updatedValues["video.resolution"] == "QHD" && updatedValues["video.super_steady"] != "On") {
+            updatedValues = updatedValues + ("video.resolution" to "FHD")
         }
         val next = if (settingId == "photo.zoom_level" || settingId == "video.zoom") {
             camera.copy(

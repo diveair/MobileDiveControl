@@ -192,7 +192,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                             nightAccumulator = accumulator
                             accumulator.setMode(NightAccumulationMode.TRAILS)
                             accumulator.setOutputIntervalNs(HyperlapseNightMath.outputIntervalNs(selection.captureRate))
-                            accumulator.setPreviewMaxFps(if (reduceUhdPreview) 15 else 30)
+                            accumulator.setPreviewMaxFps(30)
                             accumulator.setDisplayRotation(rotation)
                             accumulator.start(onInputSurfaceReady = { surface ->
                                 if (token == generation) {
@@ -257,7 +257,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                         .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                         .orEmpty()
                     val preferred = if (selection.uhdProfile.samsungSlowMotion)
-                        SamsungUhdSlowMotion.THERMAL_VIEWFINDER_FPS else 15
+                        SamsungUhdSlowMotion.THERMAL_VIEWFINDER_FPS else 30
                     thermalPreviewRange = ranges.filter { it.lower == it.upper && it.upper in preferred..30 }
                         .minByOrNull { it.upper }
                     ranges.firstOrNull { it.lower == 30 && it.upper == 30 } ?: sourceRange
@@ -496,7 +496,6 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         if (reduceUhdPreview == reduce) return
         reduceUhdPreview = reduce
         focusPreview?.reduceViewfinderLoad = reduce
-        nightAccumulator?.setPreviewMaxFps(if (reduce) 15 else 30)
         val profile = config?.uhdProfile ?: return
         if (!profile.constrained && !profile.relay && session != null && !stopping) {
             // The previous repeating request stays active if the HAL rejects its replacement.
@@ -544,10 +543,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 if (Build.VERSION.SDK_INT >= 28 && physicalFpsControl)
                     builder.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range, checkNotNull(selection.physicalCameraId))
             }
-        builder.set(CaptureRequest.CONTROL_AF_MODE, if (controls.fixedFocus || controls.focus != null)
-            CameraMetadata.CONTROL_AF_MODE_OFF else if (controls.singleAf) CameraMetadata.CONTROL_AF_MODE_AUTO
-            else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-        controls.focus?.let { builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, it) }
+        CameraControls.writeFocus(Camera2RequestSink(builder), controls.focus, controls.fixedFocus, controls.singleAf)
         controls.look?.let { look ->
             // Constrained sessions own 3A and cadence. Regular sessions use the same controls as CameraX.
             CameraControls.writeLook(Camera2RequestSink(builder), if (selection.directPreview) look.copy(

@@ -19,6 +19,7 @@ import com.mobiledivecontrol.MainActivity
 import com.mobiledivecontrol.core.*
 import com.mobiledivecontrol.platform.AirAlertStore
 import com.mobiledivecontrol.theme.DiveControlTheme
+import com.mobiledivecontrol.ui.components.HousingLinkBanner
 import java.io.File
 import java.time.Instant
 import kotlin.math.roundToInt
@@ -50,7 +51,7 @@ class AirAlertWiringInstrumentation : Instrumentation() {
             lateinit var core: ControlCore
             fun fresh(config: AirAlertSettings) {
                 core = ControlCore(AppState(mode = AppMode.CameraLive, permissions = PermissionsState(camera = true, microphone = true),
-                    housing = HousingState(connected = true, inputEnabled = true),
+                    bleConnectionState = BleConnectionState.Ready, housing = HousingState(connected = true, inputEnabled = true),
                     airAlerts = AirAlertState(settings = config)), monotonicMs = { now })
             }
             fun sample(depth: Double) {
@@ -73,7 +74,10 @@ class AirAlertWiringInstrumentation : Instrumentation() {
                         Box(Modifier.fillMaxSize().background(Color(0xFF244753)), contentAlignment = Alignment.Center) {
                             val state = rendered.value
                             if (state.airAlerts.menuOpen) DiveAlertsScreen(state) { core.dispatch(it); publish() }
-                            else DiveAlertLayer(state, true, { core.dispatch(it); publish() })
+                            else {
+                                DiveAlertLayer(state, true, { core.dispatch(it); publish() })
+                                HousingLinkBanner(state.bleConnectionState, Modifier.align(Alignment.TopCenter))
+                            }
                         }
                     }
                 }
@@ -152,9 +156,9 @@ class AirAlertWiringInstrumentation : Instrumentation() {
             show()
             check(nodes().none { it.text?.toString()?.contains("SAFETY STOP") == true })
             runOnMainSync {
-                check(!core.state.diveProfile.stopBannerVisible)
+                check(!core.state.stopBannerVisible)
                 now += 500; sample(6.0)
-                check(!core.state.diveProfile.stopBannerVisible)
+                check(!core.state.stopBannerVisible)
                 now += 500; sample(5.0); publish()
             }
             expect("OK  MINIMIZE")
@@ -162,6 +166,25 @@ class AirAlertWiringInstrumentation : Instrumentation() {
             click("OK  MINIMIZE")
             expect("SAFETY STOP: 3:00 | 5.0m")
             check(nodes().none { it.text?.contains(" | 5.0m | 5.0m") == true })
+            val reducer = ControlReducer()
+            val lost = DiveProfileTracker.unavailable(core.state.diveProfile, now)
+            for (presentation in listOf(DiveStopPresentation.Expanded, DiveStopPresentation.Minimized)) {
+                val state = core.state.copy(diveProfile = lost.copy(stopPresentation = presentation))
+                fun link(value: BleConnectionState) = runOnMainSync {
+                    rendered.value = reducer.updateBleState(state, value).state
+                }
+                link(BleConnectionState.Ready)
+                expect("DEPTH LOST")
+                link(BleConnectionState.Reconnecting)
+                expect("HOUSING NOT CONNECTED")
+                check(nodes().none { it.text?.contains("DEPTH LOST") == true })
+                link(BleConnectionState.Degraded)
+                expect("DEPTH LOST")
+            }
+            runOnMainSync { publish() }
+            expect("SAFETY STOP: 3:00 | 5.0m")
+            check(nodes().none { it.text?.contains("DEPTH LOST") == true })
+            checks += "Expanded and minimized depth loss clear on disconnect, return on a connected link with no pressure, and clear with fresh depth"
             for (depth in listOf(3.5, 6.5)) {
                 for (rate in listOf(-6.0, 0.0, 6.0)) {
                     runOnMainSync {
@@ -213,7 +236,7 @@ class AirAlertWiringInstrumentation : Instrumentation() {
             runOnMainSync {
                 key(0x50)
                 check(core.state.airAlerts.prompt == null)
-                check(core.state.diveProfile.stopExpanded)
+                check(core.state.stopExpanded)
             }
             expect("OK  MINIMIZE"); capture("recording-transparent-stop")
             runOnMainSync {

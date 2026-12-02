@@ -141,9 +141,10 @@ data class DiveProfileState(
     val continuationPending: Boolean get() = stopActive && !decompressionHold && sensorAvailable && !atSurface &&
         active?.let { it.continuation == DiveContinuation.AwaitingConfirmation && it.phase == DiveStopPhase.TooDeep } == true
     val atSurface: Boolean get() = sensorAvailable && depthMeters?.let { it <= DiveProfileTracker.SURFACE_END_METERS } == true
-    val stopBannerVisible: Boolean get() {
+    fun stopBannerVisible(housingConnected: Boolean): Boolean {
         val dive = active ?: return false
         if (decompressionHold) return true
+        if (!housingConnected && dive.phase != DiveStopPhase.Complete && (!sensorAvailable || depthMeters == null)) return false
         if (stopPresentation == DiveStopPresentation.Dismissed || (atSurface && !stopActive)) return false
         if (sensorAvailable && dive.phase == DiveStopPhase.TooDeep && dive.continuation == DiveContinuation.ConfirmedByDiver &&
             depthMeters?.let { compareStopDepth(it, dive.settings.stopDepthMeters + 1.5) >= 0 } == true) return false
@@ -152,9 +153,12 @@ data class DiveProfileState(
             depthMeters?.let { compareStopDepth(it, dive.settings.stopDepthMeters + 1.5) > 0 } == true) return false
         return dive.stopStarted
     }
-    val stopExpanded: Boolean get() = stopBannerVisible && !continuationPending &&
+    fun stopExpanded(housingConnected: Boolean): Boolean = stopBannerVisible(housingConnected) && !continuationPending &&
         (decompressionHold || stopPresentation == DiveStopPresentation.Expanded)
 }
+
+val AppState.stopBannerVisible: Boolean get() = diveProfile.stopBannerVisible(housing.connected)
+val AppState.stopExpanded: Boolean get() = diveProfile.stopExpanded(housing.connected)
 
 /**
  * Advisory recreational safety-stop timer. Trigger rules and implementation choices are in
@@ -441,7 +445,7 @@ fun reduceDiveSettings(state: AppState, command: DiveSettingsCommand): Reduction
             lastReserveConfirmationElapsedMs = session.elapsedMs))))
     }
     if (command == DiveSettingsCommand.AcknowledgeStop) {
-        if (!dive.stopExpanded || dive.decompressionHold) return Reduction(state)
+        if (!state.stopExpanded || dive.decompressionHold) return Reduction(state)
         val presentation = if (dive.stopActive) DiveStopPresentation.Minimized else DiveStopPresentation.Dismissed
         return Reduction(state.copy(diveProfile = dive.copy(stopPresentation = presentation)))
     }

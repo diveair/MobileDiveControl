@@ -7,7 +7,6 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.DynamicRangeProfiles
@@ -161,18 +160,13 @@ internal class Camera2EightKRecorder(
             recorder.setVideoSize(EIGHT_K_SIZE.width, EIGHT_K_SIZE.height)
             recorder.setVideoFrameRate(request.fps)
             recorder.setVideoEncodingBitRate(VIDEO_BITRATE_BPS)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // SDR lets the encoder negotiate its level for our 100 Mb/s target. Main tier
+            // level 6 is limited to 60 Mb/s. LOG still requires an explicit 10-bit profile.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && request.hdrLogMode == "LOG") {
                 recorder.setVideoEncodingProfileLevel(
-                    if (request.hdrLogMode == "LOG") {
-                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-                    } else {
-                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                    },
-                    when {
-                        request.fps <= 30 -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel6
-                        request.fps <= 60 -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel61
-                        else -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel62
-                    },
+                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                    if (request.fps <= 60) MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel61
+                    else MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel62,
                 )
             }
             if (request.audioEnabled) {
@@ -262,6 +256,7 @@ internal class Camera2EightKRecorder(
                                 addTargets = true,
                             )
                             configured.setRepeatingRequest(repeating, controlCaptureCallback, handler)
+                            lastLiveRequest = request
                             recorder.start()
                             startedAtElapsedMs = SystemClock.elapsedRealtime()
                             Log.i(
@@ -307,13 +302,9 @@ internal class Camera2EightKRecorder(
                 addTarget(recordingSurface)
             }
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(request.fps, request.fps))
-            CameraControls.writeLook(Camera2RequestSink(this), request.look)
-            if (request.focusDiopters != null) {
-                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                set(CaptureRequest.LENS_FOCUS_DISTANCE, request.focusDiopters)
-            } else {
-                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            }
+            val controls = Camera2RequestSink(this)
+            CameraControls.writeLook(controls, request.look)
+            CameraControls.writeFocus(controls, request.focusDiopters)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 set(CaptureRequest.CONTROL_ZOOM_RATIO, request.zoomRatio)
             }

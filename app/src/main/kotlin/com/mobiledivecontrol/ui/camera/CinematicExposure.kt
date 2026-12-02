@@ -25,7 +25,7 @@ import kotlin.math.pow
  *    water (no ND filter underwater), longer in the dark, but never beyond the frame period.
  *
  * Everything is O(1) per frame except metering, which samples a fixed 32 x 24 grid
- * (768 samples) through precomputed sRGB-to-linear and centre-weight tables: about 3 us.
+ * (768 samples) through precomputed sRGB-to-linear and centre-weight tables.
  * Not thread-safe: called from the single analysis thread.
  */
 internal class CinematicExposureController {
@@ -111,6 +111,47 @@ internal class CinematicExposureController {
     /** Luminance summary of one analysis frame. */
     data class Meter(val meanLinearLuma: Double, val clippedFraction: Double)
 
+    // The image layout is stable for a bound analyzer. Preserve the original sample order
+    // and cache byte offsets only. The buffer and its limit belong to the current frame.
+    private val sampleOffsets = IntArray(GRID_W * GRID_H)
+    private var sampleWidth = 0
+    private var sampleHeight = 0
+    private var sampleRowStride = 0
+    private var samplePixelStride = 0
+
+    fun meter(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int = 4): Meter {
+        if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) return Meter(0.0, 0.0)
+        if (width != sampleWidth || height != sampleHeight ||
+            rowStride != sampleRowStride || pixelStride != samplePixelStride) {
+            for (gy in 0 until GRID_H) {
+                val y = (2L * gy + 1L) * height / (2L * GRID_H)
+                for (gx in 0 until GRID_W) {
+                    val x = (2L * gx + 1L) * width / (2L * GRID_W)
+                    sampleOffsets[gy * GRID_W + gx] = (y * rowStride + x * pixelStride)
+                        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                }
+            }
+            sampleWidth = width
+            sampleHeight = height
+            sampleRowStride = rowStride
+            samplePixelStride = pixelStride
+        }
+        val lastStart = buffer.limit() - 3
+        var luma = 0.0
+        var clipped = 0
+        for (sample in sampleOffsets.indices) {
+            val offset = sampleOffsets[sample]
+            if (offset > lastStart) continue
+            val r = buffer.get(offset).toInt() and 255
+            val g = buffer.get(offset + 1).toInt() and 255
+            val b = buffer.get(offset + 2).toInt() and 255
+            if (r >= 250 || g >= 250 || b >= 250) clipped++
+            val y709 = RED_LINEAR[r] + GREEN_LINEAR[g] + BLUE_LINEAR[b]
+            luma += y709 * WEIGHTS[sample]
+        }
+        return Meter(luma, clipped.toDouble() / sampleOffsets.size)
+    }
+
     companion object {
         const val MID_GREY = 0.18
         const val START_EV = 0.33
@@ -159,6 +200,10 @@ internal class CinematicExposureController {
             (if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)).toFloat()
         }
 
+        private val RED_LINEAR = FloatArray(256) { 0.2126f * SRGB_TO_LINEAR[it] }
+        private val GREEN_LINEAR = FloatArray(256) { 0.7152f * SRGB_TO_LINEAR[it] }
+        private val BLUE_LINEAR = FloatArray(256) { 0.0722f * SRGB_TO_LINEAR[it] }
+
         /** Gaussian centre weighting (sigma = 0.35 of the half-diagonal), normalised. */
         private val WEIGHTS: FloatArray = run {
             val w = FloatArray(GRID_W * GRID_H)
@@ -172,33 +217,6 @@ internal class CinematicExposureController {
             }
             for (i in w.indices) w[i] = (w[i] / sum).toFloat()
             w
-        }
-
-        /**
-         * Centre-weighted mean linear luminance (Rec.709 weights) and clipped fraction of an
-         * RGBA_8888 plane, sampling a fixed grid. [buffer] is read with absolute gets, so its
-         * position is untouched.
-         */
-        fun meter(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int = 4): Meter {
-            var luma = 0.0
-            var clipped = 0
-            val limit = buffer.limit()
-            for (gy in 0 until GRID_H) {
-                val y = ((gy + 0.5) * height / GRID_H).toInt().coerceIn(0, height - 1)
-                val row = y * rowStride
-                for (gx in 0 until GRID_W) {
-                    val x = ((gx + 0.5) * width / GRID_W).toInt().coerceIn(0, width - 1)
-                    val i = row + x * pixelStride
-                    if (i + 2 >= limit) continue
-                    val r = buffer.get(i).toInt() and 0xFF
-                    val g = buffer.get(i + 1).toInt() and 0xFF
-                    val b = buffer.get(i + 2).toInt() and 0xFF
-                    if (r >= 250 || g >= 250 || b >= 250) clipped++
-                    val y709 = 0.2126f * SRGB_TO_LINEAR[r] + 0.7152f * SRGB_TO_LINEAR[g] + 0.0722f * SRGB_TO_LINEAR[b]
-                    luma += y709 * WEIGHTS[gy * GRID_W + gx]
-                }
-            }
-            return Meter(luma, clipped.toDouble() / (GRID_W * GRID_H))
         }
     }
 }

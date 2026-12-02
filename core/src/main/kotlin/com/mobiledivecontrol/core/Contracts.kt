@@ -217,7 +217,12 @@ data class HousingState(
     val lastRawButton: UByte? = null,
     /** Monotonic start of this live BLE session; never restored from disk. */
     val connectedAtMs: Long? = null,
+    /** Accepted housing presses only. Telemetry and reconnect snapshots do not imply user activity. */
+    val lastButtonAtMs: Long? = null,
 )
+
+val CameraState.idleScreenDimEnabled: Boolean
+    get() = settingValues[CameraCatalog.IDLE_DIM_KEY] == "1 min"
 
 /** Ordered exactly as the paused-recording chooser is painted and traversed. */
 enum class RecordingPausedAction {
@@ -639,7 +644,7 @@ data class AppState(
 
 sealed interface ShutOffPrompt {
     data object AwaitingPress : ShutOffPrompt
-    data class MenuPressed(val hideAtMonotonicMs: Long) : ShutOffPrompt
+    data class MenuPressed(val pressedAtMonotonicMs: Long) : ShutOffPrompt
 }
 
 sealed interface HousingButtonEvent {
@@ -942,6 +947,9 @@ data class CameraCapabilities(
     val videoCaptureLens: String? = null,
     val pendingUhdRates: List<Int> = emptyList(),
     val verifiedDirectUhdRates: Set<Int> = emptySet(),
+    /** Production uses confirmed intersections. An empty list then means no selectable size. */
+    val enforceResolutionList: Boolean = false,
+    val timeLapseResolutions: List<String> = emptyList(),
 )
 
 sealed interface BottomBarItem {

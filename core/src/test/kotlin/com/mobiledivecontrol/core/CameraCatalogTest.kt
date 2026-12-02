@@ -4,9 +4,74 @@ import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CameraCatalogTest {
+    @Test
+    fun idleDimmingIsOneGlobalOptInAndHoldingOkDoesNotToggleItAgain() {
+        val reducer = ControlReducer()
+        val initial = AppState()
+        val rail = reducer.reduce(initial, CameraCommand.OpenModeRail).state
+        val enabled = reducer.reduce(rail, CameraCommand.ActivateModeRailEntry(CameraCatalog.IDLE_DIM_RAIL_INDEX)).state
+        assertFalse(initial.camera.idleScreenDimEnabled)
+        assertTrue(enabled.camera.idleScreenDimEnabled)
+        assertEquals(rail.camera.activeMode, enabled.camera.activeMode)
+        assertEquals(initial.diveProfile, enabled.diveProfile)
+        assertEquals(enabled, reducer.reduce(enabled, CameraCommand.Confirm, repeatCount = 1).state)
+        assertEquals(rail.camera.settingValues, reducer.reduce(enabled, CameraCommand.Confirm).state.camera.settingValues)
+    }
+
+    @Test fun `recording readouts reuse the quick controls and a rate change rebuilds the shutter choices`() {
+        val state = CameraCatalog.launchCameraState(CameraModeId.ProVideo).copy(
+            settingValues = mapOf("pro_video.frame_rate" to "30fps"),
+        )
+        val controls = CameraCatalog.settingsBarItems(state)
+        val metered = state.copy(meteredExposure = MeteredExposure(iso = 200), settingsCursor = 1)
+        assertTrue(CameraCatalog.settingsBarItems(metered) === controls)
+        fun shutterOptions(items: List<BottomBarItem>) = items.filterIsInstance<BottomBarItem.Setting>()
+            .single { it.spec.id.endsWith(".shutter_speed") }.spec.options
+        val faster = state.copy(settingValues = mapOf("pro_video.frame_rate" to "60fps"))
+        assertContains(shutterOptions(controls), "1/30")
+        assertTrue("1/30" !in shutterOptions(CameraCatalog.settingsBarItems(faster)))
+    }
+
+    @Test fun `Video exposes QHD with Super Steady and a usable recorder profile`() {
+        val caps = CameraCapabilities(availableVideoResolutions = listOf("FHD", "QHD"), superSteadySupported = true,
+            videoFrameRatesByResolution = mapOf("FHD" to listOf(30), "QHD" to listOf(24, 30, 60, 120)))
+        val camera = CameraCatalog.launchCameraState(CameraModeId.Video).copy(capabilities = caps,
+            settingValues = mapOf("video.super_steady" to "On", "video.resolution" to "QHD", "video.frame_rate" to "60fps"))
+        fun sizes(state: CameraState) = CameraCatalog.settingsFor(state).single { it.id == "video.resolution" }.options
+        for (s24 in listOf(false, true)) {
+            val state = camera.copy(capabilities = caps.copy(galaxyS24VideoModes = s24))
+            assertContains(sizes(state), "QHD")
+            assertEquals(listOf("30fps", "60fps"), CameraCatalog.settingsFor(state).single { it.id == "video.frame_rate" }.options)
+            assertTrue("QHD" !in sizes(state.copy(settingValues = state.settingValues + ("video.super_steady" to "Off"))))
+        }
+        assertTrue("QHD" !in sizes(camera.copy(capabilities = caps.copy(superSteadySupported = false))))
+        assertTrue("QHD" !in sizes(camera.copy(capabilities = caps.copy(availableVideoResolutions = listOf("FHD")))))
+        assertTrue("QHD" !in sizes(camera.copy(capabilities = caps.copy(videoFrameRatesByResolution = mapOf("FHD" to listOf(30))))))
+    }
+
+    @Test fun `housing adjustments select QHD60 and return to FHD when Super Steady is disabled`() {
+        val reducer = ControlReducer()
+        val caps = CameraCapabilities(superSteadySupported = true, availableVideoResolutions = listOf("FHD", "QHD"),
+            videoFrameRatesByResolution = mapOf("FHD" to listOf(30, 60), "QHD" to listOf(30, 60)))
+        var state = AppState(camera = CameraCatalog.launchCameraState(CameraModeId.Video).copy(capabilities = caps))
+        fun nudge(id: String, step: Int) {
+            state = reducer.reduce(state, CameraCommand.NudgeSetting("video.$id", step)).state
+        }
+        nudge("super_steady", 1)
+        nudge("resolution", 1)
+        nudge("frame_rate", 1)
+        assertEquals("0.6x", state.camera.settingValues["video.lens"])
+        assertEquals("QHD", state.camera.settingValues["video.resolution"])
+        assertEquals("60fps", state.camera.settingValues["video.frame_rate"])
+        assertEquals("On", state.camera.settingValues["video.super_steady"])
+        nudge("super_steady", -1)
+        assertEquals("FHD", state.camera.settingValues["video.resolution"])
+        assertEquals("Off", state.camera.settingValues["video.super_steady"])
+    }
 
     @Test
     fun `meter changes reuse the resolved controls and camera input changes invalidate them`() {
@@ -1232,6 +1297,24 @@ class CameraCatalogTest {
         assertEquals("1/12000", CameraCatalog.nearestShutterOption(50_000L, options))
         assertEquals("1/30", CameraCatalog.nearestShutterOption(1_000_000_000L, options))
         assertEquals(null, CameraCatalog.nearestShutterOption(1_000L, listOf("Auto")))
+    }
+
+    @Test
+    fun `metered lookups preserve dial order at ties and handle extreme values`() {
+        val full = CameraCatalog.whiteBalanceLadder
+        val manual = full.mapNotNull { option -> option.removeSuffix("K").toIntOrNull()?.let { it to option } }
+        for (kelvin in 2200..10100) {
+            val expected = manual.minBy { kotlin.math.abs(it.first - kelvin) }.second
+            assertEquals(expected, CameraCatalog.nearestWhiteBalanceOption(kelvin, full))
+        }
+        val reversed = listOf("5700K", "5600K", "Auto")
+        assertEquals("5700K", CameraCatalog.nearestWhiteBalanceOption(5650, reversed))
+        assertEquals("5600K", CameraCatalog.nearestWhiteBalanceOption(Int.MIN_VALUE, reversed))
+        assertEquals("10000K", CameraCatalog.nearestWhiteBalanceOption(Int.MAX_VALUE, full))
+        val customShutters = listOf("bad", "1s", "2/4", "Auto")
+        assertEquals("1s", CameraCatalog.nearestShutterOption(750_000_000L, customShutters))
+        assertEquals("2/4", CameraCatalog.nearestShutterOption(Long.MIN_VALUE, customShutters))
+        assertEquals("1s", CameraCatalog.nearestShutterOption(Long.MAX_VALUE, customShutters))
     }
 
     /** The reusable metered snap remains correct, although circular controls do not jump to it. */

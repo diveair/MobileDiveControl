@@ -58,7 +58,7 @@ class InputRouter {
             return RouteDecision(commands = listOf(DiveSettingsCommand.ConfirmContinuationReserve))
 
         // The foreground stop owns OK until minimized/dismissed. Hidden prompts cannot act on it.
-        if (event == HousingButtonEvent.Ok && state.diveProfile.stopExpanded && !airAlertVisible(state)) {
+        if (event == HousingButtonEvent.Ok && state.stopExpanded && !airAlertVisible(state)) {
             return RouteDecision(commands = listOf(DiveSettingsCommand.AcknowledgeStop))
         }
         if (shutOffSelected && event == HousingButtonEvent.Ok && !airAlertVisible(state) &&
@@ -67,7 +67,7 @@ class InputRouter {
         }
         val ordinaryHold = visibleSeal == null && state.safety.sealState == SealState.LeakMonitoring &&
             state.safety.sealMonitor.verification == Verification.Idle && state.safety.sealMonitor.incidents.isEmpty()
-        if ((visibleSeal == state.safety.sealMonitor.banner || ordinaryHold) && !state.diveProfile.stopExpanded &&
+        if ((visibleSeal == state.safety.sealMonitor.banner || ordinaryHold) && !state.stopExpanded &&
             !airAlertVisible(state) && !state.camera.recordingLocationChooserVisible &&
             state.mode !in setOf(AppMode.Diagnostics, AppMode.DiveSettings)) {
             sealCheckInterception(state, event)?.let { return it }

@@ -104,8 +104,12 @@ import kotlin.math.sqrt
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** Samsung Food's relative cool/warm dial, mapped onto the app's calibrated Kelvin renderer. */
 internal fun foodColourTemperatureKelvin(value: String?): Int? = value
@@ -161,6 +165,14 @@ internal fun stillCaptureOutput(value: String?): StillCaptureOutput = when (valu
     else -> StillCaptureOutput.Jpeg
 }
 
+/** The camera can round a JPEG crop to its block alignment. Keep the closest advertised height. */
+internal fun nativeJpegCropHeight(width: Int, aspect: Double, heightsAtWidth: List<Int>): Int? {
+    if (width <= 0 || aspect <= 0.0 || !aspect.isFinite()) return null
+    val expected = width / aspect
+    return heightsAtWidth.minByOrNull { kotlin.math.abs(it - expected) }
+        ?.takeIf { it > 0 && kotlin.math.abs(it - expected) <= 8.0 }
+}
+
 internal fun imageCaptureOutputFormat(value: String?): Int = when (stillCaptureOutput(value)) {
     StillCaptureOutput.Raw -> ImageCapture.OUTPUT_FORMAT_RAW
     StillCaptureOutput.RawJpeg -> ImageCapture.OUTPUT_FORMAT_RAW_JPEG
@@ -186,6 +198,12 @@ internal fun livePreviewCaptureOutput(
 
 internal fun requiresDetachedStillCapture(requested: StillCaptureOutput): Boolean =
     requested != StillCaptureOutput.Jpeg
+
+internal fun shouldReleaseFailedAfLock(state: Int?, timedOut: Boolean): Boolean = when (state) {
+    CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> true
+    null, CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED, CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED -> false
+    else -> timedOut
+}
 
 /**
  * Samsung's runningPhysicalId vendor result is an internal sensor identifier (for example 58),
@@ -480,9 +498,6 @@ class CameraRuntimeController(
         /** ...and it must stay fallen for this many frames, so noise cannot end a search. */
         private const val AF_PEAK_CONFIRM = 4
 
-        /** Subsampling stride of the focus measure. */
-        private const val SHARPNESS_STRIDE = 4
-
         /** Keep native CAF active until the housing has been still for this long. */
         private const val AF_MOTION_SETTLE_MS = 320L
 
@@ -497,7 +512,7 @@ class CameraRuntimeController(
         /** Give continuous-video AF a short, smooth convergence window before locking it. */
         private const val AF_LOCK_SETTLE_MS = 650L
 
-        /** Some HALs omit the final AF state; a one-shot START still locks by contract. */
+        /** The historical hold policy allows HALs that omit the final AF state. */
         private const val AF_LOCK_RESULT_TIMEOUT_MS = 900L
 
         /** One focus tick per frame-ish: the glide reads as continuous motion, not steps. */
@@ -592,6 +607,7 @@ class CameraRuntimeController(
         val minFocusDistance: Float,
         val vendorFocusLensRange: IntRange? = null,
         val vendorFocusCalibration: List<Int> = emptyList(),
+        val calibrationCameraId: String? = null,
     ) {
         val supportsManualFocus: Boolean
             get() = transport != ManualFocusTransport.Fixed
@@ -618,7 +634,7 @@ class CameraRuntimeController(
         val maxSupportedResolution: Size?,
     )
 
-    private var previewView: PreviewView? = null
+    private var previewView: CameraPreviewHost? = null
     private var lifecycleOwner: LifecycleOwner? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
@@ -630,6 +646,12 @@ class CameraRuntimeController(
     private var lastVendorGestureMs = 0L
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var boundJpegHeights: List<Int> = emptyList()
+    private var boundPhotoClass: String? = null
+    private var boundStillWidth = 0
+    private var lastStillAspect: String? = null
+    private var lastStillViewWidth = 0
+    private var lastStillViewHeight = 0
     /** Non-null only from shutter press until the incompatible still output finishes saving. */
     private var detachedStillCaptureOutput: StillCaptureOutput? = null
     private var boundPreviewUsesEffect = false
@@ -688,8 +710,10 @@ class CameraRuntimeController(
     private val recordingSegmentFiles = mutableListOf<File>()
     private var activeRecordingSegmentFile: File? = null
     private var recordingReviewFile: File? = null
+    private var recordingReviewSegmentCount = 0
     private var recordingMetadataSnapshot: CaptureMetadataSnapshot? = null
     private val recordingFinalizeExecutor = Executors.newSingleThreadExecutor()
+    private val jpegPublishExecutor = Dispatchers.IO.asExecutor()
     /** Resume/Stop/Delete pressed before CameraX returns the finalised segment URI. */
     private var pendingRecordingAction: CameraCommand? = null
     private var onCapabilities: ((CameraCapabilities) -> Unit)? = null
@@ -1231,6 +1255,7 @@ class CameraRuntimeController(
         generation: Long,
     ): CameraCaptureSession.CaptureCallback = object : CameraCaptureSession.CaptureCallback() {
         private val surfaceTracker = RepeatingSurfaceTracker<CameraCaptureSession, android.view.Surface>()
+        private val lastCompletedResult = AtomicReference<TotalCaptureResult>()
         private val targetsMethod by lazy { CaptureRequest::class.java.getDeclaredMethod("getTargets").apply { isAccessible = true } }
 
         @Suppress("UNCHECKED_CAST")
@@ -1277,6 +1302,9 @@ class CameraRuntimeController(
             // session. It must never replace the newly-bound native session or trigger AF on a
             // closed CameraDevice; doing so visibly freezes the replacement preview.
             if (generation != cameraBindGeneration || cameraNeedsCooling()) return
+            // Preview and VideoCapture can forward the exact same HAL result. Keep callbacks on
+            // all use cases for graph handoffs, but process each distinct result once.
+            if (lastCompletedResult.getAndSet(result) === result) return
             CameraControlTrace.record(if (nativeFocusActive) "ManualFocus" else "CameraX", request, result, context, session)
             portraitTracker?.let { tracker ->
                 val face = result.get(CaptureResult.STATISTICS_FACES)?.maxByOrNull {
@@ -1500,8 +1528,8 @@ class CameraRuntimeController(
         }
     }
 
-    fun attach(
-        previewView: PreviewView,
+    internal fun attach(
+        previewView: CameraPreviewHost,
         lifecycleOwner: LifecycleOwner,
         initialState: CameraState,
         onReady: (Boolean) -> Unit,
@@ -1512,6 +1540,7 @@ class CameraRuntimeController(
         onCameraCommand: ((CameraCommand) -> Unit)? = null,
         onGraphReplacementRequired: (((() -> Unit)) -> Unit)? = null,
         onPreviewPresented: (() -> Unit)? = null,
+        readCameraState: (() -> CameraState)? = null,
     ) {
         val attachGeneration = ++cameraAttachGeneration
         cameraInitializationComplete = false
@@ -1541,20 +1570,31 @@ class CameraRuntimeController(
                     this.previewView !== previewView ||
                     this.lifecycleOwner !== lifecycleOwner
                 ) return@addListener
-                cameraProvider = cameraProviderFuture.get()
-                // Detect capabilities using CameraManager (works regardless of extensions)
+                val provider = cameraProviderFuture.get()
+                cameraProvider = provider
+                val extensions = ExtensionsManager.getInstanceAsync(context, provider)
+                // CameraX initializes extensions while the main thread discovers lens capabilities.
                 if (!capabilitiesDetected) {
                     detectDeviceCapabilitiesViaCameraManager()
                     capabilitiesDetected = true
                 }
-                // Initialize extensions manager for vendor HDR
-                initExtensions {
+                initExtensions(extensions) {
                     if (attachGeneration != cameraAttachGeneration ||
                         this.previewView !== previewView ||
                         this.lifecycleOwner !== lifecycleOwner
                     ) return@initExtensions
                     // applyState can run while ExtensionsManager is still resolving. It must not
                     // start a competing initial bind before this callback owns initialization.
+                    // Capability discovery has updated the reducer. Compose can still be
+                    // showing its previous snapshot when the extension callback arrives.
+                    readCameraState?.invoke()?.let { state ->
+                        if (state !== latestState) {
+                            applyState(
+                                state, latestWaterPressureKpa, latestAtmosphericPressureKpa,
+                                latestSurfaceAmbientKpa, latestWaterTemperatureC,
+                            )
+                        }
+                    }
                     cameraInitializationComplete = true
                     bindCamera(force = true)
                     onReady(camera != null || preparedRecorder.ownsCamera)
@@ -1783,7 +1823,7 @@ class CameraRuntimeController(
                     now - processor.lastDrawSuccessAtMs < PREVIEW_HEARTBEAT_FRESH_MS
             } ?: false
             val presentationHealthy = previewPresentationHealthy(
-                previewStreaming = pv.previewStreamState.value == PreviewView.StreamState.STREAMING,
+                previewStreaming = pv.target.previewStreamState.value == PreviewView.StreamState.STREAMING,
                 effectProcessorPresent = boundPreviewUsesEffect && effectProcessor != null,
                 effectHeartbeatFresh = effectHeartbeatFresh,
             )
@@ -1833,7 +1873,7 @@ class CameraRuntimeController(
                     Log.w(
                         TAG,
                         "Preview presentation dead after surface grace — rebuilding CameraX provider " +
-                            "(stream=${pv.previewStreamState.value}, effectHeartbeat=$effectHeartbeatFresh, " +
+                            "(stream=${pv.target.previewStreamState.value}, effectHeartbeat=$effectHeartbeatFresh, " +
                             "attached=${pv.isAttachedToWindow})",
                     )
                     previewRecoveryRebindInProgress = true
@@ -1897,7 +1937,7 @@ class CameraRuntimeController(
     private fun releaseCameraGraphThenBindLatest(
         provider: ProcessCameraProvider,
         owner: LifecycleOwner,
-        expectedPreview: PreviewView,
+        expectedPreview: CameraPreviewHost,
         presentationPrepared: Boolean = false,
     ) {
         if (pendingCameraGraphBindAfterRelease != null) return
@@ -2041,7 +2081,7 @@ class CameraRuntimeController(
 
     fun copyPreviewForTransition(callback: (android.graphics.Bitmap?) -> Unit) {
         if (preparedRecorder.ownsCamera) preparedRecorder.copyPreview(callback)
-        else callback(previewView?.bitmap)
+        else callback(previewView?.target?.bitmap)
     }
 
     /** Cover both CameraX and direct Camera2 handoffs before retiring their surfaces. */
@@ -2234,7 +2274,7 @@ class CameraRuntimeController(
 
     private fun rebuildCameraProviderAndBind(
         owner: LifecycleOwner,
-        expectedPreview: PreviewView,
+        expectedPreview: CameraPreviewHost,
         expectedAttachGeneration: Long,
     ) {
         if (cameraProviderRebuildInProgress) {
@@ -2305,7 +2345,7 @@ class CameraRuntimeController(
                         }
                         .getOrNull() ?: return@addListener
                     cameraProvider = provider
-                    initExtensions {
+                    initExtensions(ExtensionsManager.getInstanceAsync(context, provider)) {
                         if (cameraProviderRebuildGeneration != rebuildGeneration ||
                             cameraAttachGeneration != expectedAttachGeneration ||
                             previewView !== expectedPreview || lifecycleOwner !== owner
@@ -2341,9 +2381,10 @@ class CameraRuntimeController(
         }
     }
 
-    private fun initExtensions(onDone: () -> Unit) {
-        val provider = cameraProvider ?: run { onDone(); return }
-        val future = ExtensionsManager.getInstanceAsync(context, provider)
+    private fun initExtensions(
+        future: com.google.common.util.concurrent.ListenableFuture<ExtensionsManager>,
+        onDone: () -> Unit,
+    ) {
         future.addListener(
             {
                 try {
@@ -2440,6 +2481,7 @@ class CameraRuntimeController(
         afTracking = false
         afLocked = false
         afLockPending = false
+        afHoldStartedAtMs = 0L
         afHoldDiopters = null
         afHoldSharpness = null
         afSharpnessLossSamples = 0
@@ -2632,14 +2674,9 @@ class CameraRuntimeController(
         val desiredStabilizationMode = stabilizationGraphKey(cameraState)
         val desiredCaptureFormat = captureGraphKey(cameraState)
         val desiredAspectRatio = currentValue(cameraState, ".aspect_ratio")
-        val desiredGraphAspectRatio = cameraGraphAspectRatio(
-            cameraState.activeMode.captureType,
-            desiredAspectRatio,
-        )
+        val desiredGraphAspectRatio = cameraGraphAspectRatio(cameraState.activeMode.captureType, desiredAspectRatio)
         if (cameraState.activeMode.captureType != CameraCaptureType.Video) {
-            photoCropRatio(desiredAspectRatio)?.let { crop ->
-                imageCapture?.setCropAspectRatio(crop)
-            }
+            imageCapture?.let { applyStillCrop(it, desiredAspectRatio) }
         }
         val desiredGraphKey = CameraGraphKey(
             lensFacing = desiredLensFacing,
@@ -2756,10 +2793,7 @@ class CameraRuntimeController(
             hdrLogMode != boundHdrLogMode ||
             stabilizationGraphKey(cameraState) != boundStabilizationMode ||
             captureGraphKey(cameraState) != boundCaptureFormat ||
-            cameraGraphAspectRatio(
-                cameraState.activeMode.captureType,
-                currentValue(cameraState, ".aspect_ratio"),
-            ) != boundAspectRatio ||
+            cameraGraphAspectRatio(cameraState.activeMode.captureType, currentValue(cameraState, ".aspect_ratio")) != boundAspectRatio ||
             graphClass != boundGraphClass
     }
 
@@ -2843,8 +2877,8 @@ class CameraRuntimeController(
             focusRampBuilder = runCatching {
                 session.device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).also { b ->
                     cam2Surfaces.forEach { surface -> b.addTarget(surface) }
-                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    CameraControls.writeFocus(Camera2RequestSink(b), disableAf = true,
+                        trigger = CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                     b.set(
                         CaptureRequest.CONTROL_CAPTURE_INTENT,
                         CameraMetadata.CONTROL_CAPTURE_INTENT_PREVIEW,
@@ -3025,50 +3059,16 @@ class CameraRuntimeController(
     private fun centreSharpness(image: androidx.camera.core.ImageProxy): Double {
         return try {
             val plane = image.planes.firstOrNull() ?: return latestSharpness
-            val buffer = plane.buffer
-            val rowStride = plane.rowStride
-            val pixelStride = plane.pixelStride.coerceAtLeast(1)
-            val yuv = image.format == android.graphics.ImageFormat.YUV_420_888
-            val x0 = image.width / 3
-            val x1 = image.width * 2 / 3
-            val y0 = image.height / 3
-            val y1 = image.height * 2 / 3
-            var sum = 0L
-            var count = 0
-            var y = y0
-            while (y < y1) {
-                val row = y * rowStride
-                var x = x0
-                fun luma(pixelX: Int): Int {
-                    val base = row + pixelX * pixelStride
-                    val r = buffer.get(base).toInt() and 0xFF
-                    if (yuv) return r
-                    val g = buffer.get(base + 1).toInt() and 0xFF
-                    val b = buffer.get(base + 2).toInt() and 0xFF
-                    return (77 * r + 150 * g + 29 * b) ushr 8
-                }
-                if (x < x1 - SHARPNESS_STRIDE) {
-                    var previous = luma(x)
-                    while (x < x1 - SHARPNESS_STRIDE) {
-                        x += SHARPNESS_STRIDE
-                        val next = luma(x)
-                        sum += kotlin.math.abs(previous - next)
-                        previous = next
-                        count++
-                    }
-                }
-                y += SHARPNESS_STRIDE
-            }
-            if (count == 0) latestSharpness else sum.toDouble() / count
+            focusSharpness(plane.buffer, image.width, image.height, plane.rowStride,
+                plane.pixelStride.coerceAtLeast(1), image.format == android.graphics.ImageFormat.YUV_420_888,
+                latestSharpness)
         } catch (_: Exception) {
             latestSharpness
         }
     }
 
     /**
-     * Release a held plane only when the centre crop stays dramatically softer for three
-     * consecutive 5 Hz samples. A single swimmer, caustic or compression wobble cannot restart
-     * focus; a real subject-distance change can, including straight translation with no gyro cue.
+     * Two consecutive soft samples release a held plane even with a stationary housing.
      */
     private fun observeHeldFocusSharpness(sharpness: Double, sampledAtMs: Long) {
         cameraRequestHandler.post {
@@ -3135,6 +3135,7 @@ class CameraRuntimeController(
         val capability = selectedFocusCapability(latestState)
         if (capability?.supportsManualFocus == false) {
             afLocked = true
+            afHoldStartedAtMs = 0L
             afTracking = false
             return
         }
@@ -3159,12 +3160,16 @@ class CameraRuntimeController(
         afLocked = false
         afLockPending = false
         afTracking = true
+        afHoldStartedAtMs = 0L
+        val releasingCommandedPlane = afHoldDiopters != null
         afHoldDiopters = null
         afHoldSharpness = null
         afSharpnessLossSamples = 0
         afLockEligibleAtMs = eligibleAt
         if (wasLocked) submitAutofocusTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-        camera?.let { submitNativeRepeatingRequest(latestState, it) }
+        // A HAL lock only needs CANCEL. Replacing CameraX's tagged repeating request here
+        // also steals the results its flash/AE pre-capture sequence is waiting for.
+        if (releasingCommandedPlane) camera?.let { applyCamera2Options(latestState, it) }
         if (wasLocked || reason == "session start" || reason == "entered auto") {
             Log.d(TAG, "Autofocus: tracking ($reason), lock after ${settleMs}ms settle")
         }
@@ -3181,11 +3186,7 @@ class CameraRuntimeController(
                 CaptureRequest.CONTROL_CAPTURE_INTENT,
                 CameraMetadata.CONTROL_CAPTURE_INTENT_PREVIEW,
             )
-            builder.set(
-                CaptureRequest.CONTROL_AF_MODE,
-                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
-            )
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
+            CameraControls.writeFocus(Camera2RequestSink(builder), trigger = trigger)
             lastAeFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             lastAntibandingMode?.let {
                 builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it)
@@ -3209,13 +3210,16 @@ class CameraRuntimeController(
 
     /** Lock only after CAF reports a settled plane; a timeout covers HALs omitting the state. */
     private fun observeAutofocusState(result: TotalCaptureResult, now: Long) {
+        if (!afLockPending && (afLocked || !afTracking || now < afLockEligibleAtMs)) return
         if (manualFocusRequestFor(latestState) != null) return
         val state = result.get(CaptureResult.CONTROL_AF_STATE)
         if (afLockPending) {
-            val lockedByHal = state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                state == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+            val lockedByHal = state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED
             val timedOut = now - afLockRequestedAtMs >= AF_LOCK_RESULT_TIMEOUT_MS
-            if (lockedByHal || timedOut) {
+            if (shouldReleaseFailedAfLock(state, timedOut)) {
+                // Release a failed lock so continuous AF can reacquire the subject.
+                releaseAutofocusForTracking("unconfirmed focus", AF_LOCK_SETTLE_MS)
+            } else if (lockedByHal || timedOut) {
                 afLockPending = false
                 afLocked = true
                 afTracking = false
@@ -3229,10 +3233,8 @@ class CameraRuntimeController(
             }
             return
         }
-        if (afLocked || !afTracking || now < afLockEligibleAtMs) return
-
         val passivelyFocused = state == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED
-        val settleTimedOut = now - afLockEligibleAtMs >= AF_LOCK_RESULT_TIMEOUT_MS
+        val settleTimedOut = state == null && now - afLockEligibleAtMs >= AF_LOCK_RESULT_TIMEOUT_MS
         if (passivelyFocused || settleTimedOut) {
             submitAutofocusTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START)
         }
@@ -3253,10 +3255,10 @@ class CameraRuntimeController(
      */
     private fun runRampedAutofocus(reason: String) {
         val capability = selectedFocusCapability(latestState) ?: return
-        val maxD = reachableDiopters(capability)?.takeIf { it > 0f } ?: return
+        val travel = lensCalibration(capability).travel ?: return
         if (manualFocusRequestFor(latestState) != null) return
         val startValue = dialValueForCurrentLens(capability)
-            ?: afHoldDiopters?.let { (1.0 - it / maxD).coerceIn(0.0, 1.0) }
+            ?: afHoldDiopters?.let { travel.dial(it.toDouble()) }
             ?: return
 
         afSearchGen++
@@ -3265,7 +3267,7 @@ class CameraRuntimeController(
         afTracking = true
 
         fun command(value: Double) {
-            val diopters = ((1.0 - value.coerceIn(0.0, 1.0)) * maxD).toFloat()
+            val diopters = travel.diopters(value)
             afHoldDiopters = diopters
             if (!commandFocusDistance(diopters)) {
                 camera?.let { submitNativeRepeatingRequest(latestState, it) }
@@ -3300,7 +3302,7 @@ class CameraRuntimeController(
                 val elapsed = (SystemClock.elapsedRealtime() - startedAtMs).toDouble()
                 val value = startValue + direction * (elapsed / durationMs)
                 if (value !in 0.0..1.0) {
-                    finishRampedAutofocus(gen, bestValue, best, maxD, reason)
+                    finishRampedAutofocus(gen, bestValue, best, travel, reason)
                     return
                 }
                 command(value)
@@ -3312,7 +3314,7 @@ class CameraRuntimeController(
                 } else if (sharp < best * AF_PEAK_DROP) {
                     falling++
                     if (falling >= AF_PEAK_CONFIRM) {
-                        finishRampedAutofocus(gen, bestValue, best, maxD, reason)
+                        finishRampedAutofocus(gen, bestValue, best, travel, reason)
                         return
                     }
                 } else {
@@ -3334,13 +3336,13 @@ class CameraRuntimeController(
         gen: Int,
         bestValue: Double,
         bestSharpness: Double,
-        maxD: Float,
+        travel: OpticalFocusTravel,
         reason: String,
     ) {
         if (gen != afSearchGen) return
         // The search is over; stop measuring until the next one asks.
         afPullActive = false
-        val landed = ((1.0 - bestValue.coerceIn(0.0, 1.0)) * maxD).toFloat()
+        val landed = travel.diopters(bestValue)
         afHoldDiopters = landed
         afHoldSharpness = bestSharpness.takeIf { it > 0.0 }
         afHoldStartedAtMs = SystemClock.elapsedRealtime()
@@ -3697,9 +3699,7 @@ class CameraRuntimeController(
                     // only a fallback for hardware that publishes no calibration table.
                     capability?.let { dialValueForCurrentLens(it) }
                         ?: lastObservedFocusDiopters?.let { fd ->
-                            val maxD = capability?.let { reachableDiopters(it) }?.takeIf { it > 0f }
-                                ?: return@let null
-                            (1.0 - (fd / maxD).toDouble()).coerceIn(0.0, 1.0)
+                            capability?.let { lensCalibration(it).travel }?.dial(fd.toDouble())
                         }
                 }
             } else {
@@ -3749,21 +3749,21 @@ class CameraRuntimeController(
         // The pace is the diver's to choose, and separately per direction: Inward Focus Ramp
         // governs far-to-near, Outward Focus Ramp near-to-far, each 1 (slowest) to 100
         // (fastest). Interruptible throughout: turning the wheel retargets the pull mid-flight.
-        val travel = kotlin.math.abs(toNum - fromNum)
+        val dialSpan = kotlin.math.abs(toNum - fromNum)
         val inward = toNum < fromNum
         val level = CameraCatalog.focusRampLevel(cameraState, key, inward)
         val fullRackMs = rampDurationForLevel(level)
-        val durationMs = (travel * fullRackMs).toLong().coerceIn(MIN_RACK_MS, fullRackMs)
+        val durationMs = (dialSpan * fullRackMs).toLong().coerceIn(MIN_RACK_MS, fullRackMs)
         // Paced by the CLOCK rather than by counting ticks: a tick's work is never free, so
         // accumulating a fixed step per tick ran every ramp slower than the chosen rate.
         val startedAtMs = SystemClock.elapsedRealtime()
         val rampCapability = selectedFocusCapability(cameraState)
-        val rampMaxDiopters = rampCapability?.let { reachableDiopters(it) }?.takeIf { it > 0f }
+        val travel = rampCapability?.let { lensCalibration(it).travel }
 
         fun stepAt() {
             if (gen != focusSlewGen) return
             val elapsed = (SystemClock.elapsedRealtime() - startedAtMs).toDouble()
-            if (elapsed >= durationMs || rampMaxDiopters == null) {
+            if (elapsed >= durationMs || travel == null) {
                 lensFocusApplied = target
                 focusSlewTarget = null
                 cinematicPull = false
@@ -3774,7 +3774,7 @@ class CameraRuntimeController(
             val value = fromNum + (toNum - fromNum) * (elapsed / durationMs)
             val label = String.format(java.util.Locale.US, "%.4f", value)
             lensFocusApplied = label
-            val diopters = ((1.0 - value.coerceIn(0.0, 1.0)) * rampMaxDiopters).toFloat()
+            val diopters = travel.diopters(value)
             if (!commandFocusDistance(diopters)) {
                 val base = latestState
                 applySessionState(base.copy(settingValues = base.settingValues + (key to label)))
@@ -3877,10 +3877,7 @@ class CameraRuntimeController(
         // Ordinary RAW/Ultra HDR previews are capture-ready. Shader-assisted previews retain
         // their compatible graph and use the bounded still transaction when required.
         val desiredAspectRatio = currentValue(latestState, ".aspect_ratio")
-        val desiredGraphAspectRatio = cameraGraphAspectRatio(
-            latestState.activeMode.captureType,
-            desiredAspectRatio,
-        )
+        val desiredGraphAspectRatio = cameraGraphAspectRatio(latestState.activeMode.captureType, desiredAspectRatio)
         val maximumInformationLog =
             VideoDynamicRangePolicy.usesMaximumInformationStreamGraph(desiredHdrLogMode)
         val desiredGraphClass = cameraGraphClass(
@@ -3966,6 +3963,14 @@ class CameraRuntimeController(
         } else null
         val selector = vendorPortrait?.selector ?: baseSelector
         val previewEffectCompatible = graphStillCaptureOutput == StillCaptureOutput.Jpeg && vendorPortrait == null
+        // These modes have no live shader controls. At native viewfinder rates the camera
+        // can feed PreviewView directly, avoiding a full-frame GPU copy for every buffer.
+        val plainPreview = when (latestState.activeMode) {
+            CameraModeId.Food, CameraModeId.Night, CameraModeId.Panorama -> true
+            CameraModeId.Video -> (CameraCatalog.captureFrameRateFps(selectedFrameRate) ?: 30) <= 30
+            else -> false
+        } && currentValue(latestState, ".focus_peaking") == null &&
+            currentValue(latestState, ".exposure_display") == null
         // Note: vendor HDR extension (ExtensionMode.HDR) is intentionally NOT used.
         // It blocks Camera2 interop, preventing manual focus/ISO/shutter from working.
         // HDR is applied via Camera2 SCENE_MODE_HDR in applyCamera2Options instead.
@@ -4095,24 +4100,10 @@ class CameraRuntimeController(
             // Set AF_MODE_OFF in the repeating request template at bind time.
             // This is the only reliable way to disable Samsung's AF pipeline -
             // runtime Camera2 interop is accepted but Samsung HAL ignores AF_MODE changes.
-            Camera2Interop.Extender(previewBuilder)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            Camera2Interop.Extender(imageCaptureBuilder)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            Camera2Interop.Extender(analysisBuilder)
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            // Same rule as the live request: at the macro stop the public key stands down so
-            // the vendor session parameter below can reach inside its clamp.
-            if (manualFocusRequest?.vendorLensPosition == null) {
-                manualFocusRequest?.diopters?.let { focusDistance ->
-                    Camera2Interop.Extender(previewBuilder)
-                        .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
-                    Camera2Interop.Extender(imageCaptureBuilder)
-                        .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
-                    Camera2Interop.Extender(analysisBuilder)
-                        .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
-                }
-            }
+            val distance = manualFocusRequest?.takeIf { it.vendorLensPosition == null }?.diopters
+            CameraControls.writeFocus(UseCaseRequestSink(Camera2Interop.Extender(previewBuilder)), distance, disableAf = true)
+            CameraControls.writeFocus(UseCaseRequestSink(Camera2Interop.Extender(imageCaptureBuilder)), distance, disableAf = true)
+            CameraControls.writeFocus(UseCaseRequestSink(Camera2Interop.Extender(analysisBuilder)), distance, disableAf = true)
             manualFocusRequest?.vendorLensPosition?.let { lensPosition ->
                 vendorFocusLensPositionKey()?.let { key ->
                     Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(key, lensPosition)
@@ -4137,6 +4128,12 @@ class CameraRuntimeController(
             Camera2Interop.Extender(analysisBuilder).setSessionCaptureCallback(bindingSessionCaptureCallback)
         }
 
+        val dedicatedVideoPreview = previewEffectCompatible && !detachedVideoRecorderArmed &&
+            (latestState.activeMode == CameraModeId.ProVideo || latestState.activeMode == CameraModeId.Video) &&
+            selectedCaptureResolution == "UHD 4K" && CameraCatalog.captureFrameRateFps(selectedFrameRate) == 60
+        val target = previewSurface.select(
+            if (dedicatedVideoPreview) PreviewView.ImplementationMode.PERFORMANCE else PreviewView.ImplementationMode.COMPATIBLE,
+        )
         var previewRequestGeneration = 0L
         val preview = previewBuilder.build()
             .also { useCase ->
@@ -4146,20 +4143,21 @@ class CameraRuntimeController(
                         return@setSurfaceProvider
                     }
                     val requestGeneration = ++previewRequestGeneration
-                    previewSurface.surfaceProvider.onSurfaceRequested(request)
-                    if (previewSurface.implementationMode == PreviewView.ImplementationMode.COMPATIBLE) {
+                    target.surfaceProvider.onSurfaceRequested(request)
+                    if (!dedicatedVideoPreview) {
                         var presented = false
                         val mainExecutor = ContextCompat.getMainExecutor(context)
-                        // PreviewView 1.7 requires a listener. Stop queuing UI work after the
-                        // first displayed frame, except while vendor Portrait needs live frames.
+                        // TextureView delivers frame updates on the UI thread. Plain previews
+                        // need only the presentation timestamp after the first frame.
                         val frameExecutor = java.util.concurrent.Executor { frame ->
                             if (!presented || vendorPortrait != null) mainExecutor.execute(frame)
+                            else if (plainPreview) frame.run()
                         }
-                        previewSurface.setFrameUpdateListener(frameExecutor) { timestamp ->
-                            if (vendorPortrait != null && bindGeneration == cameraBindGeneration &&
+                        target.setFrameUpdateListener(frameExecutor) { timestamp ->
+                            if ((vendorPortrait != null || plainPreview) && bindGeneration == cameraBindGeneration &&
                                 requestGeneration == previewRequestGeneration && previewView === previewSurface) {
                                 CameraPipelineTelemetry.recordDisplayedFrame(bindGeneration, sourceFrameTimestampNs = timestamp)
-                                if (imageAnalysis == null) sampleVendorPortraitGesture(previewSurface, bindGeneration)
+                                if (vendorPortrait != null && imageAnalysis == null) sampleVendorPortraitGesture(target, bindGeneration)
                             }
                             if (!presented && bindGeneration == cameraBindGeneration &&
                                 requestGeneration == previewRequestGeneration && previewView === previewSurface
@@ -4171,7 +4169,7 @@ class CameraRuntimeController(
                                 // RAW/Ultra HDR preview bypasses the GL processor, which normally
                                 // supplies this generation marker. Without it every subsequent
                                 // lens/focus graph change waits forever for an already visible frame.
-                                if (vendorPortrait == null) CameraPipelineTelemetry.recordDisplayedFrame(bindGeneration)
+                                if (vendorPortrait == null && !plainPreview) CameraPipelineTelemetry.recordDisplayedFrame(bindGeneration)
                                 onPreviewPresented?.invoke()
                             }
                         }
@@ -4179,12 +4177,10 @@ class CameraRuntimeController(
                 }
             }
         // Use ResolutionSelector for better resolution support including high-res modes
-        val targetSize = if (
-            latestState.activeMode == com.mobiledivecontrol.core.CameraModeId.Panorama
-        ) {
-            PANORAMA_CAPTURE_SIZE
-        } else {
-            resolutionFor(desiredResolution)
+        val targetSize = when {
+            latestState.activeMode == com.mobiledivecontrol.core.CameraModeId.Panorama -> PANORAMA_CAPTURE_SIZE
+            latestState.activeMode.captureType == CameraCaptureType.Photo -> resolutionFor(desiredResolution, graphStillCaptureOutput)
+            else -> null
         }
         if (targetSize != null) {
             try {
@@ -4206,9 +4202,7 @@ class CameraRuntimeController(
             }
         }
 
-        val capture = imageCaptureBuilder.build().also { imageCapture ->
-            photoCropRatio(desiredAspectRatio)?.let(imageCapture::setCropAspectRatio)
-        }
+        val capture = imageCaptureBuilder.build()
         val analysis = analysisBuilder.build().also { it ->
             // A do-nothing analyzer, kept for one reason: an ImageAnalysis with no analyzer
             // stays INACTIVE and contributes nothing to the repeating request, so its
@@ -4288,7 +4282,7 @@ class CameraRuntimeController(
                         analysisMicros = (SystemClock.elapsedRealtimeNanos() - analysisStartedNs) / 1_000L,
                     )
                 }
-                val monitorHeldPlane = afLocked && !afTracking &&
+                val monitorHeldPlane = afLocked && !afTracking && afHoldStartedAtMs > 0L &&
                     now - lastAfHoldMonitorAtMs >= AF_HOLD_MONITOR_INTERVAL_MS
                 if (afPullActive || monitorHeldPlane) {
                     val sharpness = centreSharpness(image)
@@ -4354,7 +4348,7 @@ class CameraRuntimeController(
             object : CameraEffect(IMAGE_CAPTURE, recordingFinalizeExecutor, processor,
                 { error -> Log.e(TAG, "Portrait capture processing failed", error) }) {}
         }
-        val effect = if (previewEffectCompatible) {
+        val effect = if (previewEffectCompatible && !plainPreview) {
             val processor = focusPeakingProcessor
                 ?: FocusPeakingSurfaceProcessor(ContextCompat.getMainExecutor(context), portraitPhotoPreview ?: portraitFrameShader).also {
                     focusPeakingProcessor = it
@@ -4362,12 +4356,22 @@ class CameraRuntimeController(
             processor.peakingEnabled = focusAssistEnabled
             processor.reduceViewfinderLoad = reduceViewfinderLoad
             processor.exposureAssistMode = exposureAssistMode(latestState)
+            val firstFrame: (() -> Unit)? = if (dedicatedVideoPreview) {
+                {
+                    // Leave the transition cover in place until EGL queues the new image.
+                    target.postOnAnimation {
+                        if (bindGeneration == cameraBindGeneration && previewView?.target === target) {
+                            onPreviewPresented?.invoke()
+                        }
+                    }
+                }
+            } else null
             object : CameraEffect(
                 if (portraitEffectEnabled) PREVIEW or CameraEffect.VIDEO_CAPTURE else PREVIEW,
                 if (portraitEffectEnabled) OUTPUT_OPTION_ONE_FOR_EACH_TARGET else OUTPUT_OPTION_ONE_FOR_ALL_TARGETS,
                 TRANSFORMATION_ARBITRARY,
                 previewEffectExecutor,
-                processor.newBinding(bindGeneration),
+                processor.newBinding(bindGeneration, dedicatedVideoPreview && !autoFpsAllowsVariable(latestState, 60), firstFrame),
                 { error -> Log.e(TAG, "Focus peaking effect error", error) },
             ) {}
         } else {
@@ -4377,7 +4381,7 @@ class CameraRuntimeController(
                     "Timed out disconnecting preview effect before $desiredCaptureFormat bind",
                 )
             }
-            Log.i(TAG, "Direct PreviewView graph: CameraEffect is incompatible with $desiredCaptureFormat")
+            Log.i(TAG, "Direct PreviewView graph for ${latestState.activeMode} ($desiredCaptureFormat)")
             null
         }
 
@@ -4390,6 +4394,9 @@ class CameraRuntimeController(
             .setAspectRatio(
                 if (desiredAspectRatio == "4:3") AspectRatio.RATIO_4_3 else AspectRatio.RATIO_16_9,
             )
+        if (desiredResolution == "QHD" && selectedGraphCameraInfo != null) {
+            recorderBuilder.setVideoCapabilitiesSource(qhdProfileSource(selectedGraphCameraInfo))
+        }
         VideoDynamicRangePolicy.targetVideoBitrate(desiredHdrLogMode)?.let { bitrate ->
             recorderBuilder.setTargetVideoEncodingBitRate(bitrate)
         }
@@ -4445,18 +4452,8 @@ class CameraRuntimeController(
             }
         }
         if (isManualFocus) {
-            videoInterop.setCaptureRequestOption(
-                CaptureRequest.CONTROL_AF_MODE,
-                CameraMetadata.CONTROL_AF_MODE_OFF,
-            )
-            if (manualFocusRequest?.vendorLensPosition == null) {
-                manualFocusRequest?.diopters?.let { focusDistance ->
-                    videoInterop.setCaptureRequestOption(
-                        CaptureRequest.LENS_FOCUS_DISTANCE,
-                        focusDistance,
-                    )
-                }
-            }
+            val distance = manualFocusRequest?.takeIf { it.vendorLensPosition == null }?.diopters
+            CameraControls.writeFocus(UseCaseRequestSink(videoInterop), distance, disableAf = true)
             manualFocusRequest?.vendorLensPosition?.let { lensPosition ->
                 vendorFocusLensPositionKey()?.let { key ->
                     videoInterop.setCaptureRequestOption(key, lensPosition)
@@ -4621,6 +4618,14 @@ class CameraRuntimeController(
             reportRuntimeFailure("$desiredHdrLogMode is not supported by this camera configuration")
         }
         imageCapture = capture.takeIf { photoMode && !maximumInformationLog && !panoramaMode }
+        boundStillWidth = targetSize?.width ?: 0
+        boundPhotoClass = targetSize?.takeIf { imageCapture != null &&
+            (graphStillCaptureOutput == StillCaptureOutput.Jpeg || graphStillCaptureOutput == StillCaptureOutput.RawJpeg)
+        }?.let { "${(it.width.toLong() * it.height / 1_000_000.0).roundToInt()}MP" }
+        boundJpegHeights = if (baseGalaxyStillSizes && imageCapture != null && graphStillCaptureOutput == StillCaptureOutput.Jpeg)
+            nativeStillSizes().filter { it.width == boundStillWidth }.map { it.height } else emptyList()
+        lastStillAspect = null
+        imageCapture?.let { applyStillCrop(it, desiredAspectRatio) }
         lastAppliedFlash = null
         boundFocusMode = isManualFocus
         boundPreviewUsesEffect = effect != null
@@ -5044,7 +5049,7 @@ class CameraRuntimeController(
             "segment-${(recordingSegmentFiles.size + 1).toString().padStart(4, '0')}.mp4",
         )
         activeRecordingSegmentFile = segmentFile
-        val ev = currentValue(latestState, ".exposure_value", ".exposure_compensation", ".exposure")
+        val ev = exposureValue(latestState)
             ?.replace("+", "")
             ?.toDoubleOrNull()
         val evIndex = ev?.let { evCompensationIndex(boundCamera, it) }
@@ -5068,7 +5073,7 @@ class CameraRuntimeController(
         try {
             camera2EightKRecorder.start(
                 Camera2EightKRecorder.Request(
-                    previewHost = host,
+                    previewHost = host.target,
                     cameraId = cameraId,
                     fps = fps,
                     outputFile = segmentFile,
@@ -5300,7 +5305,7 @@ class CameraRuntimeController(
         nativeFocusActive = false
         deferredNavigationGraphKey = null
         pendingCameraBindGraphKey = null
-        preparedRecorder.prepare(host, selection, controls,
+        preparedRecorder.prepare(host.select(PreviewView.ImplementationMode.COMPATIBLE), selection, controls,
             onReady = {
                 pendingCaptureActionAfterGraphBind?.let { action ->
                     pendingCaptureActionAfterGraphBind = null
@@ -5496,6 +5501,14 @@ class CameraRuntimeController(
     }
 
     private fun buildCumulativeRecordingReview() {
+        // Stop and Delete already own the completed recording. Only a pause needs a review
+        // copy. A Stop arriving during an ongoing review can still reuse its finished file.
+        if (pendingRecordingAction == CameraCommand.StopVideoRecording ||
+            pendingRecordingAction == CameraCommand.DeleteVideoRecording) {
+            recordingSegmentFinalizingForReview = false
+            runPendingRecordingAction()
+            return
+        }
         val sessionDirectory = recordingSessionDirectory ?: run {
             recordingSegmentFinalizingForReview = false
             RecordingClock.reviewFinalizing.value = false
@@ -5523,6 +5536,7 @@ class CameraRuntimeController(
                         recordingReviewFile = uri.path
                             ?.let(::File)
                             ?.takeIf { it.isFile && it.length() > 0L }
+                        recordingReviewSegmentCount = segments.size
                         RecordingClock.reviewFrameCount.value = frameCount
                         RecordingClock.reviewUri.value = uri
                         Log.i(TAG, "Cumulative recording preview ready: $uri")
@@ -5628,7 +5642,9 @@ class CameraRuntimeController(
         recordingLimitGeneration++
         val sessionDirectory = recordingSessionDirectory
         val segments = recordingSegmentFiles.toList()
-        val preparedReview = recordingReviewFile
+        // A resumed recording can finalize spontaneously. Its old review covers only the
+        // prefix of this append-only segment list.
+        val preparedReview = recordingReviewFile?.takeIf { recordingReviewSegmentCount == segments.size }
         RecordingClock.reviewPlaybackSpeed.value = 1f
         val displayName = recordingSessionDisplayName
             ?: "DiveControl_${System.currentTimeMillis()}.mp4"
@@ -5770,14 +5786,15 @@ class CameraRuntimeController(
                 chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)?.toDouble()
             }
             val videoCapabilities = selectedCameraInfo?.let(::probeRecorderVideoCapabilities)
-            val videoFrameRates = videoCapabilities
-                ?.frameRatesByResolution
-                ?.values
-                ?.flatten()
-                ?.distinct()
-                ?.sorted()
-                .orEmpty()
-            val videoResolutions = videoCapabilities?.resolutions.orEmpty()
+            val profile = phoneResolutionProfile
+            val ratesBySize = videoCapabilities?.frameRatesByResolution.orEmpty().filterKeys { it in profile.videoLabels }
+            val videoFrameRates = ratesBySize.values.flatten().distinct().sorted()
+            val streams = lensChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(MediaRecorder::class.java).orEmpty()
+            val timeLapseSizes = listOf("FHD", "UHD 4K").filter { label ->
+                val size = highSpeedResolutionSize(label)!!
+                label in profile.videoLabels && size in streams && encoderSupportsVideoRate(size, 30)
+            }
             val stabilizationModes = chars.get(
                 CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
             )?.toSet().orEmpty()
@@ -5812,15 +5829,15 @@ class CameraRuntimeController(
                 torchSupported = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
                 superSteadySupported = SamsungSuperSteady.supported(chars),
                 availableVideoFrameRates = videoFrameRates,
-                availableVideoResolutions = videoResolutions,
-                availablePhotoResolutions = photoSizesForSelectedLens().keys.toList(),
+                enforceResolutionList = true,
+                timeLapseResolutions = timeLapseSizes,
+                availableVideoResolutions = ratesBySize.keys.toList(),
+                availablePhotoResolutions = photoSizesForSelectedLens(output = stillCaptureOutput(currentValue(latestState, ".save_format"))).keys.toList(),
                 encodedPhotoFormats = if (Build.VERSION.SDK_INT >= 29) buildList {
                     add("PNG")
-                    if (MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
-                        codec.isEncoder && MediaFormat.MIMETYPE_VIDEO_HEVC in codec.supportedTypes
-                    }) add("HEIF")
+                    if (hasHevcEncoder) add("HEIF")
                 } else emptyList(),
-                videoFrameRatesByResolution = videoCapabilities?.frameRatesByResolution.orEmpty(),
+                videoFrameRatesByResolution = ratesBySize,
                 videoStabilizationSupported =
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON in stabilizationModes,
                 ultraHdrJpegSupported = ultraHdrSupported,
@@ -5853,7 +5870,11 @@ class CameraRuntimeController(
         fun accepts(profile: UhdCaptureProfile) = (slowMotion || !profile.samsungSlowMotion) &&
             (codec == null || profile.codec == codec)
     }
-    private val verifiedUhdByLens = mutableMapOf<Pair<String, UhdRecordingOptions>, Map<Int, UhdCaptureProfile>>()
+    private val verifiedUhdByLens = java.util.concurrent.ConcurrentHashMap<Pair<String, UhdRecordingOptions>, Map<Int, UhdCaptureProfile>>()
+    // The analysis thread asks for the active pipeline on every metered frame. Only a rate
+    // published by discovery can select an extra UHD route. A previously removed rate simply
+    // takes the full lookup, which still checks the current lens, codec and audio permission.
+    private val discoveredUhdRates = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     private var lastUhdOptions: UhdRecordingOptions? = null
 
     private fun uhdRecordingOptions(state: CameraState): UhdRecordingOptions {
@@ -5867,7 +5888,8 @@ class CameraRuntimeController(
     private fun selectedUhdRoutes() = uhdCandidatesByLens[selectedLensValue(latestState)].orEmpty()
 
     private fun verifiedUhdProfile(state: CameraState, fps: Int?): UhdCaptureProfile? {
-        if (fps == null || fps < 60 || state.activeMode !in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion) ||
+        if (fps == null || fps < 60 || fps !in discoveredUhdRates ||
+            state.activeMode !in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion) ||
             desiredResolutionValue(state) != "UHD 4K") return null
         return verifiedUhdByLens[selectedLensValue(state) to uhdRecordingOptions(state)]?.get(fps)
     }
@@ -5925,6 +5947,23 @@ class CameraRuntimeController(
         // group. Keep their established quality-specific probe and direct Camera2 rates.
         val probePreview = Preview.Builder().build()
         val probeVideo = VideoCapture.withOutput(Recorder.Builder().build())
+        // Samsung exposes QHD under Super Steady on its ultrawide. Some firmware lists
+        // the camera and encoder size but omits the corresponding CamcorderProfile.
+        if (key.third == "0.6x" && SamsungSuperSteady.supported(characteristicsFor(key.first))) {
+            val source = qhdProfileSource(cameraInfo)
+            val qhdRates = runCatching {
+                val capabilities = Recorder.getVideoCapabilities(cameraInfo, source)
+                if (Quality.QHD !in capabilities.getSupportedQualities(DynamicRange.SDR)) return@runCatching emptyList<Int>()
+                val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.QHD))
+                    .setVideoCapabilitiesSource(source).build()
+                val session = SessionConfig(probePreview, VideoCapture.withOutput(recorder))
+                if (!cameraInfo.isSessionConfigSupported(session)) return@runCatching emptyList<Int>()
+                val size = Size(2560, 1440)
+                cameraInfo.getSupportedFrameRateRanges(session).map { it.upper }.distinct().sorted()
+                    .filter { (it == 30 || it == 60) && it in fixedRates && encoderSupportsVideoRate(size, it) }
+            }.getOrDefault(emptyList())
+            if (qhdRates.isNotEmpty()) ratesByResolution["QHD"] = qhdRates
+        }
         supportedQualities.forEach { (quality, label, feature) ->
             val groupedRanges = try {
                 val grouped = SessionConfig.Builder(probePreview, probeVideo).setRequiredFeatureGroup(feature).build()
@@ -5975,7 +6014,7 @@ class CameraRuntimeController(
                 val size = highSpeedResolutionSize(label)
                 // The physical sensor's default stream map and its video recording table can
                 // describe different readout modes. Respect the selected sensor's exact UHD row.
-                val recordingRates = if (size == UhdCaptureProfile.size || physicalId == mainPhysicalId)
+                val recordingRates = if (size == UhdCaptureProfile.size || label == "QHD" || physicalId == mainPhysicalId)
                     vendorRegular[size].orEmpty() else emptyList()
                 if (size == null) label == "8K" && selectedLensValue(latestState) !in setOf("Auto", "1x")
                 else if (size !in sizes && (size != UhdCaptureProfile.size || recordingRates.isEmpty())) true
@@ -6012,6 +6051,7 @@ class CameraRuntimeController(
         val qualified = relevant.filter { it.verified(context, options.audio) }.toSet()
         val selectable = relevant.filter { it.selectableOn(Build.FINGERPRINT, it in qualified) }
             .groupBy { it.fps }.mapValues { (_, routes) -> routes.firstOrNull { it in qualified } ?: routes.first() }
+        discoveredUhdRates.addAll(selectable.keys)
         verifiedUhdByLens[lens to options] = selectable
         val pending = relevant.map { it.fps }.distinct() - qualified.map { it.fps }.toSet()
         ratesByResolution["UHD 4K"] = (existingUhd + selectable.keys).distinct().sorted()
@@ -6055,7 +6095,8 @@ class CameraRuntimeController(
             // Samsung Camera's S24 Pro Video/8K logical device. It is omitted from
             // CameraManager.cameraIdList for ordinary clients, but some firmware revisions still
             // allow explicit characteristics/open access by ID; probe instead of assuming.
-            if (Build.MANUFACTURER.equals("samsung", ignoreCase = true) && cameraInfo.lensFacing == CameraSelector.LENS_FACING_BACK) add("56")
+            if (!phoneResolutionProfile.requiresPublic8K && Build.MANUFACTURER.equals("samsung", ignoreCase = true) &&
+                cameraInfo.lensFacing == CameraSelector.LENS_FACING_BACK) add("56")
         }.distinct()
         candidateIds.forEach { cameraId ->
             val chars = runCatching { manager.getCameraCharacteristics(cameraId) }
@@ -6071,6 +6112,9 @@ class CameraRuntimeController(
                 ?.getOutputSizes(MediaRecorder::class.java)
                 .orEmpty()
                 .any { it.width == EIGHT_K_SIZE.width && it.height == EIGHT_K_SIZE.height }
+            // On the S25 the vendor table accepts the session but the recorder receives zero frames.
+            // Allow updated firmware to qualify automatically once it publishes the recorder stream.
+            if (!publicEightK && phoneResolutionProfile.requiresPublic8K) return@forEach
             val vendorConfigurations = vendorCharacteristic(
                 chars,
                 "samsung.android.scaler.availableVideoConfigurations",
@@ -6142,6 +6186,10 @@ class CameraRuntimeController(
     private val encoderRateCache = mutableMapOf<Triple<Size, Int, String>, Boolean>()
     private val videoEncoders by lazy {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
+    }
+
+    private val hasHevcEncoder by lazy {
+        videoEncoders.any { MediaFormat.MIMETYPE_VIDEO_HEVC in it.supportedTypes }
     }
 
     private fun encoderSupports(size: Size, fps: Int, mime: String): Boolean =
@@ -6410,7 +6458,7 @@ class CameraRuntimeController(
         val underwaterSolution = underwaterCommandSolution.takeIf { underwater }
         val signature = SessionSignature(
             flash = currentValue(cameraState, ".flash"),
-            exposure = currentValue(cameraState, ".exposure_compensation", ".exposure_value", ".exposure"),
+            exposure = exposureValue(cameraState),
             lens = currentValue(cameraState, ".lens"),
             // Panorama's three looks are applied to its RGBA analysis/stitch pixels. Reissuing
             // Samsung's live tonemap/noise request for this UI-only change can strand the
@@ -6464,9 +6512,9 @@ class CameraRuntimeController(
             previous.copy(manualFocus = signature.manualFocus) == signature
         ) {
             val capability = selectedFocusCapability(cameraState)
-            val maxDiopters = capability?.let { reachableDioptersCached(it) }?.takeIf { it > 0f }
+            val travel = capability?.let { lensCalibration(it).travel }
             val dial = signature.manualFocus.toDouble().coerceIn(0.0, 1.0)
-            if (maxDiopters != null && commandFocusDistance(((1.0 - dial) * maxDiopters).toFloat())) {
+            if (travel != null && commandFocusDistance(travel.diopters(dial))) {
                 lastAppliedSessionSignature = signature
                 lensFocusApplied = signature.manualFocus
                 if (Log.isLoggable(TAG, Log.DEBUG)) {
@@ -6501,6 +6549,7 @@ class CameraRuntimeController(
             afPullActive = false
             afLocked = false
             afLockPending = false
+            afHoldStartedAtMs = 0L
             afHoldDiopters = null
             afHoldSharpness = null
             afSharpnessLossSamples = 0
@@ -6632,7 +6681,7 @@ class CameraRuntimeController(
     /** Whether this state asks for cinematic auto exposure and the pipeline can meter it. */
     private fun cinematicExposureWanted(state: CameraState): Boolean =
         state.activeMode.captureType == CameraCaptureType.Video &&
-            currentValue(state, ".exposure_compensation", ".exposure_value", ".exposure") == CameraCatalog.EV_AUTO &&
+            exposureValue(state) == CameraCatalog.EV_AUTO &&
             currentValue(state, ".iso")?.toIntOrNull() == null &&
             currentValue(state, ".shutter_speed")?.let { parseShutterNs(it) } == null &&
             !usesPreparedRecorder(state)
@@ -6667,7 +6716,7 @@ class CameraRuntimeController(
         }
         cinematicExposureActive = true
         val plane = image.planes.firstOrNull() ?: return
-        val meter = CinematicExposureController.meter(
+        val meter = cinematicExposure.meter(
             plane.buffer, image.width, image.height, plane.rowStride, plane.pixelStride,
         )
         val chars = characteristicsFor(boundCameraId(boundCamera))
@@ -6792,7 +6841,7 @@ class CameraRuntimeController(
         // ── Exposure ──
         val isoValue = currentValue(cameraState, ".iso")?.toIntOrNull()
         val shutterNs = currentValue(cameraState, ".shutter_speed")?.let { parseShutterNs(it) }
-        val evValue = currentValue(cameraState, ".exposure_compensation", ".exposure_value", ".exposure")
+        val evValue = exposureValue(cameraState)
         val cinematic = cinematicExposureOutput
             ?.takeIf { evValue == CameraCatalog.EV_AUTO && isoValue == null && shutterNs == null && cinematicExposureActive && cameraX }
         val exposure: ExposurePlan = when {
@@ -7100,12 +7149,9 @@ class CameraRuntimeController(
             try {
                 val manualFocusRequest = manualFocusRequestFor(cameraState) ?: return true
                 val builder = CaptureRequestOptions.Builder()
-                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                CameraControls.writeFocus(CameraXRequestSink(builder), manualFocusRequest.diopters,
+                    disableAf = true, trigger = CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                 applyNativeZoom(builder, cameraState, boundCamera)
-                manualFocusRequest.diopters?.let { focusDiopters ->
-                    builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
-                }
                 manualFocusRequest.vendorLensPosition?.let { lensPosition ->
                     vendorFocusLensPositionKey()?.let { key ->
                         builder.setCaptureRequestOption(key, lensPosition)
@@ -7156,26 +7202,11 @@ class CameraRuntimeController(
             // the focal plane does not move at all.
             val manualFocusRequest = manualFocusRequestFor(cameraState)
             applyNativeZoom(builder, cameraState, boundCamera)
-            if (manualFocusRequest == null) {
-                val held = afHoldDiopters
-                if (held != null) {
-                    // Auto, holding: the plane is commanded, so nothing that rebuilds this
-                    // request can disturb it. Only movement starts a new search.
-                    builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                    builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, held)
-                } else {
-                    // Auto, steady state: the HAL keeps the subject sharp. CONTINUOUS_VIDEO
-                    // damps its own travel and takes over from wherever our pull left the lens.
-                    builder.set(
-                        CaptureRequest.CONTROL_AF_MODE,
-                        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
-                    )
-                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                }
-            } else {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            CameraControls.writeFocus(Camera2RequestSink(builder),
+                if (manualFocusRequest == null) afHoldDiopters else manualFocusRequest.diopters,
+                disableAf = manualFocusRequest != null || selectedFocusCapability(cameraState)?.supportsManualFocus == false,
+                trigger = CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            if (manualFocusRequest != null) {
                 applyNativeFocusRequest(builder, cameraState, manualFocusRequest, session.device.id)
             }
 
@@ -8400,7 +8431,7 @@ class CameraRuntimeController(
     /** Copies the already-encoded staged JPEG byte-for-byte; Save never recompresses the stitch. */
     private fun publishPanorama(review: PendingPanoramaReview): android.net.Uri =
         writePanoramaImage(review.displayName, review.saveLocation) { stream ->
-            review.file.inputStream().use { it.copyTo(stream) }
+            review.file.copyEncodedMediaTo(stream)
         }
 
     private fun writePanoramaImage(
@@ -9253,17 +9284,18 @@ class CameraRuntimeController(
                 ) {
                     val raw = frames.firstNotNullOfOrNull { it.rawFile }
                         ?: error("The RAW frame was not written")
-                    published += publishExpertFile(
+                    published += publishImageFile(
                         raw,
                         "$baseName.dng",
                         "image/x-adobe-dng",
                         saveLocation,
+                        cropExpertRaw = phoneResolutionProfile.modelName == "Galaxy S25",
                     )
                 }
                 if (requestedOutput != StillCaptureOutput.Raw) {
                     published += if (encodedFormat != null) PhotoFileEncoder.publish(
                         context, outputFile, encodedFormat, baseName, saveLocation.relativePath,
-                    ) else publishExpertFile(
+                    ) else publishImageFile(
                         outputFile,
                         "$baseName.jpg",
                         "image/jpeg",
@@ -9295,11 +9327,12 @@ class CameraRuntimeController(
         }
     }
 
-    private fun publishExpertFile(
+    private fun publishImageFile(
         source: File,
         displayName: String,
         mimeType: String,
         saveLocation: com.mobiledivecontrol.core.RecordingSaveLocation,
+        cropExpertRaw: Boolean = false,
     ): Uri {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
@@ -9314,12 +9347,12 @@ class CameraRuntimeController(
             ?: error("MediaStore rejected $displayName")
         try {
             resolver.openOutputStream(uri, "w")?.use { output ->
-                source.inputStream().use { input -> input.copyTo(output) }
+                if (!cropExpertRaw || !S25ExpertRawCrop.write(source, output)) source.copyEncodedMediaTo(output)
             } ?: error("Could not open $displayName for writing")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                resolver.update(uri, ContentValues().apply {
+                check(resolver.update(uri, ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
-                }, null, null)
+                }, null, null) == 1)
             }
             return uri
         } catch (error: Exception) {
@@ -9488,10 +9521,18 @@ class CameraRuntimeController(
                 }
             },
         ).build()
-        val privateJpeg = convertedFormat?.let { File(context.cacheDir, "$baseName-source.jpg") }
+        // CameraX atomically renames a finished JPEG for file destinations. Its MediaStore
+        // destination copies the same file through a 1 KiB buffer on this CameraX version.
+        val stageJpeg = convertedFormat != null ||
+            (captureOutput == StillCaptureOutput.Jpeg && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        val privateJpeg = if (stageJpeg) File(context.cacheDir, "capture-${UUID.randomUUID()}.jpg") else null
         val jpegOutput = privateJpeg?.let { ImageCapture.OutputFileOptions.Builder(it).build() }
             ?: output(jpegName, "image/jpeg")
-        val rawOutput = output(rawName, "image/x-adobe-dng")
+        val cropRaw = capturedMode == CameraModeId.ExpertRaw && phoneResolutionProfile.modelName == "Galaxy S25" &&
+            (captureOutput == StillCaptureOutput.Raw || captureOutput == StillCaptureOutput.RawJpeg)
+        val privateRaw = if (cropRaw) File(context.cacheDir, "capture-${UUID.randomUUID()}.dng") else null
+        val rawOutput = privateRaw?.let { ImageCapture.OutputFileOptions.Builder(it).build() }
+            ?: output(rawName, "image/x-adobe-dng")
         val expectedResults = if (captureOutput == StillCaptureOutput.RawJpeg) 2 else 1
         val remainingResults = AtomicInteger(expectedResults)
         val terminal = AtomicBoolean(false)
@@ -9522,17 +9563,31 @@ class CameraRuntimeController(
             }
 
             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                if (convertedFormat != null && privateJpeg != null) {
-                    recordingFinalizeExecutor.execute {
+                val isRaw = captureOutput == StillCaptureOutput.Raw || outputFileResults.imageFormat == android.graphics.ImageFormat.RAW_SENSOR
+                val staged = if (isRaw) privateRaw else privateJpeg
+                if (staged != null) {
+                    // A finished image can publish while a previous movie is still finalizing.
+                    // Keep bitmap encodes serialized to bound peak memory for large stills.
+                    val executor = if (convertedFormat == null) jpegPublishExecutor else recordingFinalizeExecutor
+                    executor.execute {
                         val result = runCatching {
-                            PhotoFileEncoder.publish(context, privateJpeg, convertedFormat, baseName, saveLocation.relativePath)
+                            if (convertedFormat != null && !isRaw) {
+                                PhotoFileEncoder.publish(context, staged, convertedFormat, baseName, saveLocation.relativePath)
+                            } else {
+                                try {
+                                    if (isRaw) publishImageFile(staged, rawName, "image/x-adobe-dng", saveLocation, cropExpertRaw = true)
+                                    else publishImageFile(staged, jpegName, "image/jpeg", saveLocation)
+                                } finally {
+                                    staged.delete()
+                                }
+                            }
                         }
                         ContextCompat.getMainExecutor(context).execute {
                             result.onSuccess { uri ->
-                                Log.i(TAG, "Photo saved: mode=$capturedMode base=$baseName kind=$convertedFormat uri=$uri")
+                                Log.i(TAG, "Photo saved: mode=$capturedMode base=$baseName kind=${convertedFormat ?: captureOutput} uri=$uri")
                                 finishSuccess()
                             }.onFailure { error ->
-                                onError(ImageCaptureException(ImageCapture.ERROR_FILE_IO, "$convertedFormat encoding failed", error))
+                                onError(ImageCaptureException(ImageCapture.ERROR_FILE_IO, "${convertedFormat ?: captureOutput} save failed", error))
                             }
                         }
                     }
@@ -9549,6 +9604,7 @@ class CameraRuntimeController(
 
             override fun onError(exception: ImageCaptureException) {
                 privateJpeg?.delete()
+                privateRaw?.delete()
                 if (!terminal.compareAndSet(false, true)) return
                 finishPortrait()
                 Log.e(TAG, "Photo capture failed ($captureOutput)", exception)
@@ -9585,6 +9641,8 @@ class CameraRuntimeController(
             }
         } catch (error: Throwable) {
             if (terminal.compareAndSet(false, true)) {
+                privateRaw?.delete()
+                privateJpeg?.delete()
                 finishPortrait()
                 Log.e(TAG, "Photo output is not supported by the bound camera", error)
                 restoreEffectedPreviewAfterStillCapture()
@@ -9770,34 +9828,16 @@ class CameraRuntimeController(
         val manualFocusRequest = manualFocusRequestFor(cameraState)
         val vendorLensPosition = manualFocusRequest?.vendorLensPosition
         val isFixedFocus = selectedFocusCapability(cameraState)?.supportsManualFocus == false
+        CameraControls.writeFocus(CameraXRequestSink(builder),
+            manualFocusRequest?.takeIf { it.vendorLensPosition == null }?.diopters,
+            disableAf = manualFocusRequest != null || isFixedFocus,
+            trigger = if (manualFocusRequest != null) CameraMetadata.CONTROL_AF_TRIGGER_IDLE else null)
         if (manualFocusRequest != null) {
-            // Manual focus, Samsung's way: AF off + vendor lens position, in the same request.
-            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-            // The public key is the ONLY control that moves the lens frame to frame on this
-            // HAL. Tried and rejected: the vendor lens-position key in a repeating request is
-            // echoed back in every result while the lens stays put, with or without
-            // samsung.android.control.shootingMode declared alongside it.
-            //
-            if (vendorLensPosition == null) {
-                manualFocusRequest.diopters?.let { d ->
-                    builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, d)
-                }
-            }
             vendorLensPosition?.let { pos ->
                 vendorFocusLensPositionKey()?.let { key -> trySetVendorOption(builder, key, pos) }
             }
             lastCommandedLensPos = vendorLensPosition
             Log.d(TAG, "CameraX manual focus: vendorLensPos=$vendorLensPosition norm=${manualFocusRequest.normalizedFocus}")
-        } else if (isFixedFocus) {
-            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-        } else {
-            // CONTINUOUS_VIDEO, not CONTINUOUS_PICTURE: its contract is exactly the product's
-            // requirement — AF engages from the lens's CURRENT plane and racks smoothly to
-            // the subject, no sudden jumps. And no LENS_FOCUS_DISTANCE is ever written in AF
-            // mode: the old unconditional 0f here was a live snap-to-infinity on HALs that
-            // half-honour AF-mode semantics.
-            builder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
 
         // --- Effect mode ---
@@ -10000,6 +10040,7 @@ class CameraRuntimeController(
         "HD 720p" -> Size(1280, 720)
         "FHD 1920×824" -> Size(1920, 824)
         "FHD" -> Size(1920, 1080)
+        "QHD" -> Size(2560, 1440)
         "UHD 4K" -> Size(3840, 2160)
         else -> null
     }
@@ -10009,20 +10050,52 @@ class CameraRuntimeController(
             "SD 480p" -> Quality.SD
             "HD 720p" -> Quality.HD
             "FHD" -> Quality.FHD
+            "QHD" -> Quality.QHD
             "UHD 4K" -> Quality.UHD
             else -> Quality.HIGHEST
         }
         return QualitySelector.from(requested)
     }
 
-    private fun photoCropRatio(value: String?): Rational? = when (value) {
-        "4:3" -> Rational(4, 3)
-        "16:9" -> Rational(16, 9)
-        "1:1" -> Rational(1, 1)
-        "Full" -> previewView?.rootView?.let { view ->
-            if (view.width > 0 && view.height > 0) Rational(maxOf(view.width, view.height), minOf(view.width, view.height)) else null
+    private fun qhdProfileSource(info: androidx.camera.core.CameraInfo): Int =
+        if (Quality.QHD in Recorder.getVideoCapabilities(info).getSupportedQualities(DynamicRange.SDR))
+            Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE else Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+
+    @android.annotation.SuppressLint("RestrictedApi")
+    private fun applyStillCrop(capture: ImageCapture, aspect: String?) {
+        val view = if (aspect == "Full") previewView?.rootView else null
+        val width = view?.width ?: 0
+        val height = view?.height ?: 0
+        if (aspect == lastStillAspect && width == lastStillViewWidth && height == lastStillViewHeight) return
+        val ratio = when (aspect) {
+            "4:3" -> Rational(4, 3)
+            "1:1" -> Rational(1, 1)
+            "16:9" -> Rational(16, 9)
+            "Full" -> if (width > 0 && height > 0) Rational(maxOf(width, height), minOf(width, height)) else return
+            else -> return
         }
-        else -> null
+        // A Galaxy JPEG can be 4000 x 2252 at 16:9. Use the stream for this lens and
+        // source width. Limiting the match to eight lines accommodates JPEG alignment.
+        val nativeHeight = if (aspect == "16:9" || aspect == "Full")
+            nativeJpegCropHeight(boundStillWidth, ratio.toDouble(), boundJpegHeights) else null
+        val measured = boundPhotoClass?.let { phoneResolutionProfile.jpegSize(it, aspect ?: return) }
+        if (measured != null) {
+            val source = capture.resolutionInfo?.resolution ?: return
+            val (w, h) = measured
+            val fits = w <= source.width && h <= source.height &&
+                (aspect != "Full" || kotlin.math.abs(w.toDouble() / h - ratio.toDouble()) < 0.012)
+            // CameraX 1.7 applies this buffer-space viewport in its JPEG save operation.
+            // The ratio alone cannot express a centered 2992-square crop of a 4000x3000 image.
+            val cropWidth = if (fits) w else minOf(source.width, (source.height * ratio.toDouble()).roundToInt())
+            val cropHeight = if (fits) h else minOf(source.height, (source.width / ratio.toDouble()).roundToInt())
+            val left = (source.width - cropWidth) / 2
+            val top = (source.height - cropHeight) / 2
+            capture.setViewPortCropRect(android.graphics.Rect(left, top, left + cropWidth, top + cropHeight))
+        }
+        capture.setCropAspectRatio(nativeHeight?.let { Rational(boundStillWidth, it) } ?: ratio)
+        lastStillAspect = aspect
+        lastStillViewWidth = width
+        lastStillViewHeight = height
     }
 
     private fun exposureAssistMode(cameraState: CameraState): Int = when (
@@ -10130,6 +10203,10 @@ class CameraRuntimeController(
     }
 
     private class ResolvedCatalog(val settings: List<CameraSettingSpec>) {
+        // The historic aliases are resolved in catalog order, once per settings list.
+        val exposure = settings.firstOrNull {
+            it.id.endsWith(".exposure_compensation") || it.id.endsWith(".exposure_value") || it.id.endsWith(".exposure")
+        }
         val bySuffix = buildMap {
             for (spec in settings) {
                 val dot = spec.id.lastIndexOf('.')
@@ -10137,19 +10214,27 @@ class CameraRuntimeController(
             }
         }
     }
-    @Volatile private var resolvedCatalog: ResolvedCatalog? = null
+    private class CatalogSelection(val state: CameraState, val catalog: ResolvedCatalog)
+    @Volatile private var catalogSelection: CatalogSelection? = null
 
-    private fun currentValue(cameraState: CameraState, suffix: String): String? {
+    private fun catalogFor(cameraState: CameraState): ResolvedCatalog {
+        val last = catalogSelection
+        if (last != null && last.state === cameraState) return last.catalog
         val settings = CameraCatalog.settingsFor(cameraState)
-        val cached = resolvedCatalog
-        val catalog = if (cached != null && cached.settings === settings) cached else
-            ResolvedCatalog(settings).also { resolvedCatalog = it }
-        return catalog.bySuffix[suffix]?.let { CameraCatalog.currentValue(cameraState, it) }
+        val catalog = if (last != null && last.catalog.settings === settings) last.catalog else ResolvedCatalog(settings)
+        catalogSelection = CatalogSelection(cameraState, catalog)
+        return catalog
     }
+
+    private fun currentValue(cameraState: CameraState, suffix: String): String? =
+        catalogFor(cameraState).bySuffix[suffix]?.let { CameraCatalog.currentValue(cameraState, it) }
+
+    private fun exposureValue(state: CameraState): String? =
+        catalogFor(state).exposure?.let { CameraCatalog.currentValue(state, it) }
 
     private fun currentValue(cameraState: CameraState, vararg suffixes: String): String? {
         // Several legacy alternatives can match; preserve the first match in catalog order.
-        val spec = CameraCatalog.settingsFor(cameraState).firstOrNull { setting -> suffixes.any { setting.id.endsWith(it) } }
+        val spec = catalogFor(cameraState).settings.firstOrNull { setting -> suffixes.any { setting.id.endsWith(it) } }
             ?: return null
         return CameraCatalog.currentValue(cameraState, spec)
     }
@@ -10257,6 +10342,7 @@ class CameraRuntimeController(
                 minFocusDistance = profile.minFocusDistance,
                 vendorFocusLensRange = profile.vendorFocusLensRange,
                 vendorFocusCalibration = profile.vendorFocusCalibration,
+                calibrationCameraId = profile.physicalCameraId ?: profile.logicalCameraId,
             )
         }
     }
@@ -10333,6 +10419,7 @@ class CameraRuntimeController(
                 minFocusDistance = logicalMinFocus,
                 vendorFocusLensRange = vendorRange,
                 vendorFocusCalibration = mainProfile?.vendorFocusCalibration.orEmpty(),
+                calibrationCameraId = mainProfile?.let { it.physicalCameraId ?: it.logicalCameraId },
             )
         }
         return lensFocusCapabilities[lensValue]
@@ -10343,6 +10430,7 @@ class CameraRuntimeController(
                     minFocusDistance = profile.minFocusDistance,
                     vendorFocusLensRange = profile.vendorFocusLensRange,
                     vendorFocusCalibration = profile.vendorFocusCalibration,
+                    calibrationCameraId = profile.physicalCameraId ?: profile.logicalCameraId,
                 )
             }
     }
@@ -10406,9 +10494,7 @@ class CameraRuntimeController(
         // actuator. Measured — asking 17.3 dpt parks the lens at DAC 4088 ≈ 5.8 cm, which is
         // the stock camera's own bottom stop. We had never seen it because we coerced our own
         // request to the declared value before sending it; the clamp was ours, not the HAL's.
-        val diopters = reachableDiopters(capability)?.let { maxDiopters ->
-            ((1.0 - normalizedFocus.coerceIn(0.0, 1.0)) * maxDiopters).toFloat().coerceAtLeast(0f)
-        }
+        val diopters = lensCalibration(capability).travel?.diopters(normalizedFocus)
         // Samsung writes no Qualcomm focus-value key; neither do we.
         val vendorFocusValue: Float? = null
         if (diopters == null && vendorLensPosition == null) {
@@ -10768,43 +10854,50 @@ class CameraRuntimeController(
      */
     private fun dialValueForCurrentLens(capability: LensFocusCapabilityProfile): Double? {
         val pos = lastObservedVendorLensPos ?: return null
-        val (slope, intercept) = focusCalibrationFit(capability) ?: return null
-        val maxD = reachableDiopters(capability)?.takeIf { it > 0f } ?: return null
+        val calibration = lensCalibration(capability)
+        val (slope, intercept) = calibration.fit ?: return null
         val diopters = (pos - intercept) / slope
-        return (1.0 - diopters / maxD).coerceIn(0.0, 1.0)
+        return calibration.travel?.dial(diopters)
     }
 
-    private var reachableCacheKey: LensFocusCapabilityProfile? = null
-    private var reachableCacheValue: Float? = null
+    private data class LensCalibration(
+        val capability: LensFocusCapabilityProfile,
+        val fit: Pair<Double, Double>?,
+        val travel: OpticalFocusTravel?,
+    )
 
-    /**
-     * [reachableDiopters] memoised for the per-frame path.
-     *
-     * It runs a least-squares fit over the lens calibration table, which is why the glide hoists
-     * it out of its step loop. The wheel path needs the same value every frame, and the lens
-     * capability only changes when the bound lens does.
-     */
-    private fun reachableDioptersCached(capability: LensFocusCapabilityProfile): Float? {
-        if (reachableCacheKey != capability) {
-            reachableCacheKey = capability
-            reachableCacheValue = reachableDiopters(capability)
-        }
-        return reachableCacheValue
+    @Volatile private var lastCalibration: LensCalibration? = null
+
+    // A bench measurement belongs to one handset and optical module. Keep it
+    // out of cloud backup and ignore it after a module or calibration change.
+    private val measuredInfinity by lazy {
+        val values = java.util.Properties()
+        val file = File(context.noBackupFilesDir, "optical-infinity.properties")
+        if (file.isFile && file.length() in 1L..4096L) runCatching {
+            file.inputStream().buffered().use(values::load)
+        }.onFailure { values.clear() }
+        values
     }
 
-    private fun reachableDiopters(capability: LensFocusCapabilityProfile): Float? {
+    private fun lensCalibration(capability: LensFocusCapabilityProfile): LensCalibration {
+        // Only static lens characteristics participate. Read the live actuator separately on
+        // every handoff. Publish the key and both derived values together across camera threads.
+        lastCalibration?.let { if (it.capability == capability) return it }
         val declared = capability.minFocusDistance.takeIf { it > 0f }
         val range = capability.vendorFocusLensRange?.takeIf { it.last > it.first }
         val fit = focusCalibrationFit(capability)
-        if (range == null || fit == null) return declared
-        val (slope, intercept) = fit
-        val maxDiopters = ((range.last - intercept) / slope).toFloat()
-        // Never go BELOW the declared limit, and refuse a nonsensical fit.
-        return if (maxDiopters.isFinite() && declared != null && maxDiopters > declared) {
-            maxDiopters
-        } else {
-            declared
+        val maxDiopters = if (range != null && fit != null && declared != null) {
+            val (slope, intercept) = fit
+            ((range.last - intercept) / slope).toFloat().takeIf { it.isFinite() && it > declared }
+        } else null
+        val travel = (maxDiopters ?: declared)?.takeIf { it.isFinite() && it > 0f }?.let { near ->
+            val far = if (capability.calibrationCameraId == null || capability.vendorFocusCalibration.isEmpty() || measuredInfinity.isEmpty()) null else {
+                val key = Build.MODEL + "/" + capability.calibrationCameraId + "/" + capability.vendorFocusCalibration.joinToString(",")
+                measuredInfinity.getProperty(key)?.toFloatOrNull()?.takeIf { it > 0f && it * 2 < near }
+            }
+            OpticalFocusTravel(near, far ?: 0f)
         }
+        return LensCalibration(capability, fit, travel).also { lastCalibration = it }
     }
 
     /**
@@ -10967,7 +11060,6 @@ class CameraRuntimeController(
         var usePhysicalKeys = canUsePhysicalRequestKeys(sessionDeviceId, physicalCameraId)
 
         request.diopters?.let { focusDiopters ->
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
             if (usePhysicalKeys) {
                 usePhysicalKeys = trySetPhysicalCameraKey(
                     builder = builder,
@@ -11110,24 +11202,52 @@ class CameraRuntimeController(
         return copyOfRange(0, endIndex).toString(Charsets.US_ASCII)
     }
 
-    /** Only sizes the selected lens exposes to this still pipeline; no synthetic megapixels. */
-    private fun photoSizesForSelectedLens(): Map<String, Size> = runCatching {
+    private val baseGalaxyStillSizes = Build.MANUFACTURER.equals("samsung", ignoreCase = true) &&
+        listOf("SM-S911", "SM-S921", "SM-S931", "SM-S942").any { Build.MODEL.startsWith(it, ignoreCase = true) }
+    private val phoneResolutionProfile by lazy {
+        (context.applicationContext as com.mobiledivecontrol.DiveControlApp).phoneResolutions
+    }
+    private val stillSizesByCamera = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, List<Size>>()
+
+    private fun nativeStillSizes(format: Int = android.graphics.ImageFormat.JPEG): List<Size> = runCatching {
         val id = selectedLensProfile(latestState)?.physicalCameraId
-            ?: selectedCameraIdForBinding(latestState, desiredLensFacing(latestState)) ?: return emptyMap()
-        val map = characteristicsFor(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?: return emptyMap()
-        val sizes = (map.getOutputSizes(android.graphics.ImageFormat.JPEG).orEmpty().toList() +
-            map.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG).orEmpty())
+            ?: selectedCameraIdForBinding(latestState, desiredLensFacing(latestState)) ?: return emptyList()
+        stillSizesByCamera.getOrPut(id to format) {
+            val map = characteristicsFor(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?: return emptyList()
+            (map.getOutputSizes(format).orEmpty().toList() + map.getHighResolutionOutputSizes(format).orEmpty())
+                .distinct().sortedByDescending { it.width.toLong() * it.height }
+        }
+    }.getOrDefault(emptyList())
+
+    /** Only sizes the selected lens exposes to this still pipeline. */
+    private fun photoSizesForSelectedLens(preferSamsungJpeg: Boolean = false, output: StillCaptureOutput = StillCaptureOutput.Jpeg): Map<String, Size> {
+        val native = when (output) {
+            StillCaptureOutput.Raw -> nativeStillSizes(android.graphics.ImageFormat.RAW_SENSOR)
+            StillCaptureOutput.RawJpeg -> {
+                val jpegSizes = nativeStillSizes()
+                nativeStillSizes(android.graphics.ImageFormat.RAW_SENSOR).filter(jpegSizes::contains)
+            }
+            StillCaptureOutput.UltraHdrJpeg -> nativeStillSizes(android.graphics.ImageFormat.JPEG_R)
+            StillCaptureOutput.Jpeg -> nativeStillSizes()
+        }
+        val sizes = native
             .filter { kotlin.math.abs(it.width.toDouble() / it.height - 4.0 / 3.0) < 0.02 }
-            .sortedByDescending { it.width.toLong() * it.height }
         val largest = sizes.firstOrNull() ?: return emptyMap()
         val candidates = sizes.filter { it.width.toLong() * it.height >= 10_000_000L }.ifEmpty { listOf(largest) }
-        candidates.groupBy { "${(it.width.toDouble() * it.height / 1_000_000).roundToInt()}MP" }
-            .mapValues { (_, values) -> values.first() }.toList().sortedBy { it.second.width }.toMap()
-    }.getOrDefault(emptyMap())
+        return candidates.groupBy { "${(it.width.toDouble() * it.height / 1_000_000).roundToInt()}MP" }
+            .mapValues { (label, values) ->
+                if (preferSamsungJpeg && label == "12MP") values.firstOrNull { it.width == 4000 && it.height == 3000 } ?: values.first()
+                else values.first()
+            }.filterKeys(phoneResolutionProfile::allowsPhoto).toList().sortedBy { it.second.width }.toMap()
+    }
 
-    private fun resolutionFor(value: String?): Size? = photoSizesForSelectedLens().let { sizes ->
-        sizes[value] ?: sizes.values.lastOrNull()
+    private fun resolutionFor(value: String?, output: StillCaptureOutput): Size? {
+        val galaxyJpeg = baseGalaxyStillSizes && latestState.activeMode.captureType == CameraCaptureType.Photo &&
+            output == StillCaptureOutput.Jpeg
+        val sizes = photoSizesForSelectedLens(preferSamsungJpeg = galaxyJpeg || (baseGalaxyStillSizes && output != StillCaptureOutput.UltraHdrJpeg), output = output)
+        val label = if (galaxyJpeg && value == null) "12MP" else value
+        return sizes[label] ?: sizes.values.lastOrNull()
     }
 
     private fun underwaterFilterProfile(value: String?, depthMeters: Double?): RggbChannelVector? {

@@ -6,13 +6,17 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.opengl.EGLExt
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.view.Choreographer
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
@@ -98,6 +102,8 @@ void main() {
     if (uOn < 0.5) { gl_FragColor = display; return; }
 
     vec3 w = vec3(0.299, 0.587, 0.114);
+    float lc = dot(c.rgb, w);
+    if (lc >= 0.97) { gl_FragColor = display; return; }
     float tl = dot(texture2D(uSamp, vTex + uStep*vec2(-1,-1)).rgb, w);
     float tc = dot(texture2D(uSamp, vTex + uStep*vec2( 0,-1)).rgb, w);
     float tr = dot(texture2D(uSamp, vTex + uStep*vec2( 1,-1)).rgb, w);
@@ -116,6 +122,8 @@ void main() {
     // only the brightest edges crossing a fixed threshold.
     float mean = (tl + tc + tr + ml + mr + bl + bc + br) * 0.125;
     float norm = edge / (mean + 0.05);
+    // Both conditions make the final overlay weight zero. Skip the four coarse taps.
+    if (norm <= uThr || mean >= 0.97) { gl_FragColor = display; return; }
 
     // Dual-scale sharpness ratio — the true focus discriminator. A genuinely sharp
     // edge completes its transition within one pixel, so its fine-pitch gradient
@@ -133,7 +141,6 @@ void main() {
 
     // Blown highlights carry steep gradients whether or not they are in focus — a
     // lamp halo peaks at any lens position. Never peak on or beside saturation.
-    float lc = dot(c.rgb, w);
     // 0.55, not the theoretical ~0.9: the vendor ISP's noise reduction spreads even a
     // perfectly focused edge across 2-3 pixels, which alone costs a third of the ratio.
     // Genuine defocus sits near 0.3-0.4, so the margin holds.
@@ -178,6 +185,11 @@ void main() {
     // ── Public knobs ──────────────────────────────────────────────────
     @Volatile var peakingEnabled = false
     @Volatile var reduceViewfinderLoad = false
+        set(value) {
+            if (field == value) return
+            field = value
+            glH.post(::updateDisplayRate)
+        }
     private var lastPreviewTimestampNs = 0L
     /** 0 off, 1 zebra 70 IRE, 2 zebra 95 IRE, 3 false colour. */
     @Volatile var exposureAssistMode = 0
@@ -198,7 +210,7 @@ void main() {
     private val bindingGenerationLock = Any()
     @Volatile private var activeBindingGeneration = 0L
     @Volatile private var released = false
-    private var directFirstFrame: (() -> Unit)? = null
+    private var firstOutputFrame: (() -> Unit)? = null
 
     /** Camera2 preview adapter. Only the display passes through peaking; encoder targets stay separate. */
     fun attachDirectPreview(size: android.util.Size, output: Surface, rotationDegrees: Int,
@@ -213,7 +225,7 @@ void main() {
                 bufInit()
                 texInit(size.width, size.height)
                 directPreview = true
-                directFirstFrame = onPresented
+                firstOutputFrame = onPresented
                 android.opengl.Matrix.setIdentityM(directRotation, 0)
                 android.opengl.Matrix.translateM(directRotation, 0, 0.5f, 0.5f, 0f)
                 android.opengl.Matrix.rotateM(directRotation, 0, -rotationDegrees.toFloat(), 0f, 0f, 1f)
@@ -224,14 +236,14 @@ void main() {
                 outEgl = EGL14.eglCreateWindowSurface(dpy, cfg, output, intArrayOf(EGL14.EGL_NONE), 0)
                 check(outEgl != EGL14.EGL_NO_SURFACE) { "Could not attach focus preview" }
                 val st = checkNotNull(inST)
-                st.setOnFrameAvailableListener { glH.post { draw(generation, generation, st) } }
+                st.setOnFrameAvailableListener({ draw(generation, generation, st) }, glH)
                 val surface = checkNotNull(inSurf)
                 cbExecutor.execute { if (!released) onReady(surface) }
             } catch (error: Throwable) { cbExecutor.execute { onError(error) } }
         }
     }
 
-    fun newBinding(cameraBindingGeneration: Long): SurfaceProcessor {
+    fun newBinding(cameraBindingGeneration: Long, fixed60Display: Boolean = false, onPresented: (() -> Unit)? = null): SurfaceProcessor {
         val surfaceGeneration = synchronized(bindingGenerationLock) {
             check(!released) { "Focus peaking processor is released" }
             ++activeBindingGeneration
@@ -239,11 +251,11 @@ void main() {
         lastDrawSuccessAtMs = 0L
         return object : SurfaceProcessor {
             override fun onInputSurface(request: SurfaceRequest) {
-                onInputSurface(surfaceGeneration, cameraBindingGeneration, request)
+                onInputSurface(surfaceGeneration, cameraBindingGeneration, request, fixed60Display)
             }
 
             override fun onOutputSurface(output: SurfaceOutput) {
-                onOutputSurface(surfaceGeneration, output)
+                onOutputSurface(surfaceGeneration, output, fixed60Display, onPresented)
             }
         }
     }
@@ -257,6 +269,7 @@ void main() {
     private var ctx: EGLContext = EGL14.EGL_NO_CONTEXT
     private var cfg: EGLConfig? = null
     private var tmpSurf: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var currentSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     // ── Input ─────────────────────────────────────────────────────────
     private var inST: SurfaceTexture? = null
@@ -268,6 +281,8 @@ void main() {
     private val effectOutputs = mutableListOf<EffectOutput>()
     private var outEgl: EGLSurface = EGL14.EGL_NO_SURFACE
     private var outSO: SurfaceOutput? = null
+    private var fixedRateDisplay: Surface? = null
+    private var lastDisplaySlotNs = 0L
     private var outGeneration = 0L
     private var directPreview = false
     private val directRotation = FloatArray(16)
@@ -298,6 +313,7 @@ void main() {
         surfaceGeneration: Long,
         cameraBindingGeneration: Long,
         request: SurfaceRequest,
+        fixed60Display: Boolean = false,
     ) {
         val sz = request.resolution
         // The single number that sizes every other GPU decision here: StreamSharing may hand
@@ -344,8 +360,10 @@ void main() {
                         }
                     }
                 }
-                st.setOnFrameAvailableListener {
-                    glH.post { draw(surfaceGeneration, cameraBindingGeneration, st) }
+                if (fixed60Display && Build.VERSION.SDK_INT >= 33) {
+                    listenOnDisplayClock(surfaceGeneration, cameraBindingGeneration, st)
+                } else {
+                    st.setOnFrameAvailableListener({ draw(surfaceGeneration, cameraBindingGeneration, st) }, glH)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "onInputSurface failed", e)
@@ -359,7 +377,51 @@ void main() {
         onOutputSurface(activeBindingGeneration, output)
     }
 
-    private fun onOutputSurface(generation: Long, output: SurfaceOutput) {
+    @RequiresApi(33)
+    private fun listenOnDisplayClock(generation: Long, cameraGeneration: Long, input: SurfaceTexture) {
+        val clock = Choreographer.getInstance() // GL thread looper
+        var queued = false
+        val pulse = object : Choreographer.VsyncCallback {
+            override fun onVsync(data: Choreographer.FrameData) {
+                queued = false
+                if (released || generation != activeBindingGeneration || inST !== input) return
+                // Pick the earliest timeline that still has a submission deadline. The
+                // preferred timeline can queue a finished viewfinder an extra refresh ahead.
+                val now = System.nanoTime()
+                val timeline = data.frameTimelines.firstOrNull { it.deadlineNanos > now }
+                    ?: data.preferredFrameTimeline
+                val slot = timeline.expectedPresentationTimeNanos
+                val early = skipWarmPreviewFrame(reduceViewfinderLoad, lastDisplaySlotNs, slot)
+                draw(generation, cameraGeneration, input, slot, early)
+                // A slower viewfinder can drain a camera frame between display slots. Show the
+                // newest latched image on its next slot even if the camera then stops sending.
+                if (early && input.timestamp != lastPreviewTimestampNs) {
+                    queued = true
+                    clock.postVsyncCallback(this)
+                }
+            }
+        }
+        input.setOnFrameAvailableListener({
+            if (!queued) {
+                queued = true
+                clock.postVsyncCallback(pulse)
+            }
+        }, glH)
+    }
+
+    private fun updateDisplayRate() {
+        val surface = fixedRateDisplay ?: return
+        if (Build.VERSION.SDK_INT >= 30 && surface.isValid) {
+            try {
+                surface.setFrameRate(if (reduceViewfinderLoad) 30f else 60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (error: RuntimeException) {
+                Log.d(TAG, "Display surface retired before frame-rate hint", error)
+            }
+        }
+    }
+
+    private fun onOutputSurface(generation: Long, output: SurfaceOutput, fixed60Display: Boolean = false,
+                                onPresented: (() -> Unit)? = null) {
         if (released || generation != activeBindingGeneration) {
             output.close()
             return
@@ -409,6 +471,8 @@ void main() {
                 outSO?.close()
                 outSO = output
                 outGeneration = generation
+                firstOutputFrame = onPresented
+                lastDisplaySlotNs = 0L
                 outW = output.size.width
                 outH = output.size.height
                 Log.i(TAG, "peaking output surface ${outW}x${outH} generation=$generation")
@@ -424,7 +488,11 @@ void main() {
                     )
                     output.close()
                     outSO = null
+                    fixedRateDisplay = null
                     outGeneration = 0L
+                } else {
+                    fixedRateDisplay = surf.takeIf { fixed60Display }
+                    updateDisplayRate()
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "onOutputSurface failed", e)
@@ -439,6 +507,8 @@ void main() {
         surfaceGeneration: Long,
         cameraBindingGeneration: Long,
         requestedInput: SurfaceTexture,
+        displaySlotNs: Long = 0L,
+        betweenSlots: Boolean = false,
     ) {
         if (released || surfaceGeneration != activeBindingGeneration || inST !== requestedInput) return
         val st = inST ?: return
@@ -453,7 +523,7 @@ void main() {
             // SurfaceTexture.updateTexImage() requires the texture's GL context to be current.
             // After a mode/resolution rebind the old window was deliberately parked above, so
             // bind the replacement output before consuming its first camera buffer.
-            if (!EGL14.eglMakeCurrent(dpy, outEgl, outEgl, ctx)) {
+            if (!makeCurrent(outEgl)) {
                 val error = EGL14.eglGetError()
                 Log.w(
                     TAG,
@@ -466,7 +536,9 @@ void main() {
             val sourceFrameTimestampNs = st.timestamp
             // Drain every input buffer. On this preview-only output, skip the GPU pass
             // between display frames. The encoder has its own surface.
-            if (skipWarmPreviewFrame(reduceViewfinderLoad, lastPreviewTimestampNs, sourceFrameTimestampNs)) return
+            if (betweenSlots || skipWarmPreviewFrame(
+                    reduceViewfinderLoad && displaySlotNs == 0L, lastPreviewTimestampNs, sourceFrameTimestampNs,
+                )) return
             st.getTransformMatrix(stm)
             // Ask CameraX what the output surface actually wants: it composes the input
             // transform with whatever rotation/crop this pipeline shape introduces.
@@ -475,34 +547,24 @@ void main() {
 
             GLES20.glViewport(0, 0, outW, outH)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            GLES20.glUseProgram(prog)
-
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, inTex)
-            GLES20.glUniform1i(lSamp, 0)
-
+            // texInit selected this program and unit. updateTexImage binds the external texture.
             GLES20.glUniformMatrix4fv(lSTM, 1, false, outStm, 0)
-            // One INPUT pixel per tap: a blurred (out-of-focus) edge spreads its
-            // gradient across many sensor pixels, so at this pitch it reads soft and
-            // stays unpeaked, while the display scale can no longer skew the measure.
-            GLES20.glUniform2f(lStep, 1f / maxOf(inW, 1), 1f / maxOf(inH, 1))
             GLES20.glUniform1f(lOn, if (peakingEnabled) 1f else 0f)
             GLES20.glUniform1f(lThr, peakingThreshold)
             GLES20.glUniform1f(lExposure, exposureAssistMode.toFloat())
 
-            vb!!.position(0)
-            GLES20.glVertexAttribPointer(lPos, 2, GLES20.GL_FLOAT, false, 0, vb)
-            GLES20.glEnableVertexAttribArray(lPos)
-            tb!!.position(0)
-            GLES20.glVertexAttribPointer(lTex, 2, GLES20.GL_FLOAT, false, 0, tb)
-            GLES20.glEnableVertexAttribArray(lTex)
-
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            if (displaySlotNs != 0L) {
+                // EGL supplies a lower bound, whereas Choreographer predicts the centre of
+                // a refresh. Allow the panel clock to arrive fractionally before that estimate.
+                EGLExt.eglPresentationTimeANDROID(dpy, outEgl, displaySlotNs - 1_000_000L)
+            }
             if (EGL14.eglSwapBuffers(dpy, outEgl)) {
+                lastDisplaySlotNs = displaySlotNs
                 lastPreviewTimestampNs = sourceFrameTimestampNs
-                directFirstFrame?.let { callback ->
-                    directFirstFrame = null
-                    cbExecutor.execute { if (!released) callback() }
+                firstOutputFrame?.let { callback ->
+                    firstOutputFrame = null
+                    cbExecutor.execute { if (!released && surfaceGeneration == activeBindingGeneration) callback() }
                 }
                 lastDrawSuccessAtMs = SystemClock.elapsedRealtime()
                 CameraPipelineTelemetry.recordDisplayedFrame(
@@ -511,6 +573,8 @@ void main() {
                     sourceFrameTimestampNs,
                 )
             } else {
+                lastDisplaySlotNs = 0L
+                currentSurface = EGL14.EGL_NO_SURFACE
                 // Swap failure does NOT throw — without this check a dead output surface
                 // (destroyed while backgrounded) looks like a healthy pipeline upstream.
                 val now = SystemClock.elapsedRealtime()
@@ -522,6 +586,7 @@ void main() {
                 }
             }
         } catch (e: Exception) {
+            currentSurface = EGL14.EGL_NO_SURFACE
             Log.e(TAG, "draw error", e)
         }
     }
@@ -529,7 +594,8 @@ void main() {
     // ── EGL init ──────────────────────────────────────────────────────
     private fun drawEffectOutputs(generation: Long, cameraGeneration: Long, st: SurfaceTexture) {
         try {
-            makeTemporarySurfaceCurrent()
+            // Input latching only needs this context. Keep the last live output current.
+            if (currentSurface == EGL14.EGL_NO_SURFACE) makeTemporarySurfaceCurrent()
             st.updateTexImage()
             st.getTransformMatrix(stm)
             val timestamp = st.timestamp
@@ -540,7 +606,7 @@ void main() {
                 // A combined target can feed a recording. Only skip a dedicated display surface.
                 if (output.targets == androidx.camera.core.CameraEffect.PREVIEW &&
                     skipWarmPreviewFrame(reduceViewfinderLoad, lastPreviewTimestampNs, timestamp)) continue
-                if (!EGL14.eglMakeCurrent(dpy, entry.egl, entry.egl, ctx)) continue
+                if (!makeCurrent(entry.egl)) continue
                 output.updateTransformMatrix(outStm, stm)
                 if (frameShader is PortraitPhotoPreview) frameShader.prepare(inTex, outStm)
                 GLES20.glViewport(0, 0, output.size.width, output.size.height)
@@ -563,13 +629,18 @@ void main() {
                 frameShader?.bind(inW, inH, timestamp)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 android.opengl.EGLExt.eglPresentationTimeANDROID(dpy, entry.egl, timestamp)
-                if (EGL14.eglSwapBuffers(dpy, entry.egl) && preview) {
+                if (!EGL14.eglSwapBuffers(dpy, entry.egl)) {
+                    currentSurface = EGL14.EGL_NO_SURFACE
+                } else if (preview) {
                     lastPreviewTimestampNs = timestamp
                     lastDrawSuccessAtMs = SystemClock.elapsedRealtime()
                     CameraPipelineTelemetry.recordDisplayedFrame(cameraGeneration, lastDrawSuccessAtMs, timestamp)
                 }
             }
-        } catch (error: Exception) { Log.e(TAG, "Portrait output failed", error) }
+        } catch (error: Exception) {
+            currentSurface = EGL14.EGL_NO_SURFACE
+            Log.e(TAG, "Portrait output failed", error)
+        }
     }
 
     private fun releaseEffectOutputs() {
@@ -604,12 +675,21 @@ void main() {
             "EGL context is not initialized"
         }
         check(tmpSurf != EGL14.EGL_NO_SURFACE) { "EGL pbuffer surface is not initialized" }
-        if (!EGL14.eglMakeCurrent(dpy, tmpSurf, tmpSurf, ctx)) {
+        if (!makeCurrent(tmpSurf)) {
             val error = EGL14.eglGetError()
             throw IllegalStateException(
                 "Could not make EGL pbuffer current: 0x${Integer.toHexString(error)}",
             )
         }
+    }
+
+    // This thread owns the context. A preview-only stream keeps the same draw surface
+    // across input frames, including frames drained between warm viewfinder updates.
+    private fun makeCurrent(surface: EGLSurface): Boolean {
+        if (currentSurface === surface) return true
+        val bound = EGL14.eglMakeCurrent(dpy, surface, surface, ctx)
+        currentSurface = if (bound) surface else EGL14.EGL_NO_SURFACE
+        return bound
     }
 
     private fun progInit() {
@@ -645,8 +725,21 @@ void main() {
 
     private fun texInit(w: Int, h: Int) {
         inST?.setOnFrameAvailableListener(null)
+        lastPreviewTimestampNs = 0L
         inW = w
         inH = h
+        // This EGL context belongs to one processor. The plain preview keeps the same
+        // program and quad across frames. Reapply its input-pixel pitch on every rebind.
+        if (frameShader == null) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glUseProgram(prog)
+            GLES20.glUniform1i(lSamp, 0)
+            GLES20.glUniform2f(lStep, 1f / maxOf(w, 1), 1f / maxOf(h, 1))
+            GLES20.glVertexAttribPointer(lPos, 2, GLES20.GL_FLOAT, false, 0, vb)
+            GLES20.glEnableVertexAttribArray(lPos)
+            GLES20.glVertexAttribPointer(lTex, 2, GLES20.GL_FLOAT, false, 0, tb)
+            GLES20.glEnableVertexAttribArray(lTex)
+        }
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
         inTex = ids[0]
@@ -697,6 +790,7 @@ void main() {
                     }
                     outSO?.close()
                     outSO = null
+                    fixedRateDisplay = null
                     outGeneration = 0L
                 } finally {
                     parked.countDown()
@@ -725,9 +819,11 @@ void main() {
             if (prog != 0) { GLES20.glDeleteProgram(prog); prog = 0 }
             if (outEgl != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, outEgl)
             outEgl = EGL14.EGL_NO_SURFACE
+            fixedRateDisplay = null
             outSO?.close(); outSO = null; outGeneration = 0L
             if (tmpSurf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, tmpSurf)
             EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            currentSurface = EGL14.EGL_NO_SURFACE
             if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx)
             if (dpy != EGL14.EGL_NO_DISPLAY) EGL14.eglTerminate(dpy)
             dpy = EGL14.EGL_NO_DISPLAY; ctx = EGL14.EGL_NO_CONTEXT

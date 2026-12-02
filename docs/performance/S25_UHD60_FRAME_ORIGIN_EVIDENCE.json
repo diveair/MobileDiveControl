@@ -1,0 +1,2885 @@
+{
+  "device": "SM-S931W",
+  "firmware": "S931WVLUDDZJB",
+  "scope": "Stationary rear 1x Pro Video, 3840x2160, UHD60 HLG. Thermal readings are °C (skin, battery), preview intervals use actual SurfaceFlinger presentation time.",
+  "recordings": {
+    "originTraceWide": {
+      "start": [
+        34.1,
+        33.5
+      ],
+      "peak": [
+        40.8,
+        39.5
+      ],
+      "seconds": 99.9,
+      "saved": {
+        "frames": 5981,
+        "fps": 59.8699,
+        "p95Ms": 16.678,
+        "over25ms": 11,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 5680,
+        "fps": 59.859,
+        "p95Ms": 16.6651,
+        "gapsOver25ms": 15,
+        "maxMs": 33.3315
+      },
+      "atRecordingSeconds": {
+        "0": [
+          36.4,
+          34.7
+        ],
+        "60": [
+          39.2,
+          37.6
+        ]
+      },
+      "guard": false,
+      "severity": 1,
+      "controls": 25,
+      "Mbps": 60.137,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11347,
+      "postRecordingThermalSamples": 6,
+      "hevc": {
+        "video_full_range_flag": [
+          0
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 2,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 2
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": null,
+      "gapsInFirst180s": 11,
+      "gapsOver25msPer30s": [
+        0,
+        6,
+        4,
+        1
+      ]
+    },
+    "originLogicalFull": {
+      "start": [
+        37.3,
+        37.7
+      ],
+      "peak": [
+        43.4,
+        42.6
+      ],
+      "seconds": 94.915,
+      "saved": {
+        "frames": 5678,
+        "fps": 59.8219,
+        "p95Ms": 16.678,
+        "over25ms": 15,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 2913,
+        "fps": 32.394,
+        "p95Ms": 33.3307,
+        "gapsOver25ms": 2482,
+        "maxMs": 49.9865
+      },
+      "atRecordingSeconds": {
+        "0": [
+          39.5,
+          37.9
+        ],
+        "60": [
+          42,
+          41.1
+        ]
+      },
+      "guard": false,
+      "severity": 2,
+      "controls": 25,
+      "Mbps": 60.05,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11424,
+      "postRecordingThermalSamples": 6,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": null,
+      "gapsInFirst180s": 15,
+      "gapsOver25msPer30s": [
+        4,
+        2,
+        9,
+        0
+      ]
+    },
+    "originEncoderCsc": {
+      "start": [
+        38,
+        38.8
+      ],
+      "peak": [
+        41.5,
+        40.7
+      ],
+      "seconds": 29.91,
+      "saved": {
+        "frames": 1792,
+        "fps": 59.9129,
+        "p95Ms": 16.678,
+        "over25ms": 2,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 1492,
+        "fps": 59.901,
+        "p95Ms": 16.6633,
+        "gapsOver25ms": 3,
+        "maxMs": 33.3251
+      },
+      "atRecordingSeconds": {
+        "0": [
+          39.4,
+          38.7
+        ]
+      },
+      "guard": false,
+      "severity": 1,
+      "controls": 25,
+      "Mbps": 60.26,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11292,
+      "postRecordingThermalSamples": 6,
+      "hevc": {
+        "video_full_range_flag": [
+          0
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 2,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 131072,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 2
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": null,
+      "gapsInFirst180s": 2,
+      "gapsOver25msPer30s": [
+        2
+      ]
+    },
+    "originLabFull": {
+      "start": [
+        36.8,
+        37.2
+      ],
+      "peak": [
+        45,
+        44.8
+      ],
+      "seconds": 219.073,
+      "saved": {
+        "frames": 13076,
+        "fps": 59.6878,
+        "p95Ms": 16.678,
+        "over25ms": 64,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 6832,
+        "fps": 31.912,
+        "p95Ms": 33.3298,
+        "gapsOver25ms": 5871,
+        "maxMs": 2415.8051
+      },
+      "atRecordingSeconds": {
+        "0": [
+          37.3,
+          37.6
+        ],
+        "60": [
+          41.7,
+          41.2
+        ],
+        "120": [
+          43.3,
+          42.9
+        ],
+        "180": [
+          44.4,
+          44
+        ]
+      },
+      "guard": true,
+      "severity": 3,
+      "controls": 25,
+      "Mbps": 60.197,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11268,
+      "postRecordingThermalSamples": 0,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": {
+        "ms": 231714,
+        "skin": 44.9,
+        "battery": 44.8,
+        "severity": 2,
+        "clock": 0
+      },
+      "gapsInFirst180s": 24,
+      "gapsOver25msPer30s": [
+        1,
+        0,
+        4,
+        7,
+        8,
+        4,
+        31,
+        9
+      ]
+    },
+    "originRegularFull": {
+      "start": [
+        36.8,
+        37.2
+      ],
+      "peak": [
+        45,
+        44.8
+      ],
+      "seconds": 229.094,
+      "saved": {
+        "frames": 13679,
+        "fps": 59.7092,
+        "p95Ms": 16.678,
+        "over25ms": 62,
+        "duplicatePts": 0,
+        "maxMs": 33.355
+      },
+      "preview": {
+        "frames": 7183,
+        "fps": 32.056,
+        "p95Ms": 33.3297,
+        "gapsOver25ms": 6259,
+        "maxMs": 49.9937
+      },
+      "atRecordingSeconds": {
+        "0": [
+          37.6,
+          37.5
+        ],
+        "60": [
+          41.7,
+          41
+        ],
+        "120": [
+          43.3,
+          42.8
+        ],
+        "180": [
+          44.4,
+          43.9
+        ]
+      },
+      "guard": true,
+      "severity": 3,
+      "controls": 25,
+      "Mbps": 60.044,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11281,
+      "postRecordingThermalSamples": 0,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": {
+        "ms": 242044,
+        "skin": 44.9,
+        "battery": 44.8,
+        "severity": 2,
+        "clock": 0
+      },
+      "gapsInFirst180s": 22,
+      "gapsOver25msPer30s": [
+        0,
+        1,
+        5,
+        2,
+        8,
+        6,
+        23,
+        17
+      ]
+    },
+    "samsungOriginVerifiedAuto300": {
+      "start": [
+        36.7,
+        37.2
+      ],
+      "peak": [
+        44.4,
+        44.5
+      ],
+      "seconds": 300.69,
+      "saved": {
+        "frames": 18050,
+        "fps": 60.04065249047234,
+        "p95Ms": 16.655555555555555,
+        "over25ms": 0,
+        "duplicatePts": 0
+      },
+      "preview": {
+        "frames": 17746,
+        "fps": 60.018,
+        "p95Ms": 16.665,
+        "gapsOver25ms": 0,
+        "maxMs": 16.9485
+      },
+      "atRecordingSeconds": {
+        "0": [
+          37.4,
+          37.2
+        ],
+        "60": [
+          41.4,
+          40.4
+        ],
+        "120": [
+          42.9,
+          42.3
+        ],
+        "180": [
+          43.7,
+          43.3
+        ],
+        "240": [
+          43.8,
+          43.9
+        ],
+        "295": [
+          44.3,
+          44.5
+        ]
+      },
+      "guard": false,
+      "severity": 2,
+      "controls": 36,
+      "Mbps": 119.924,
+      "runtimeErrors": null,
+      "decodedPatches": 5,
+      "audio": [
+        {
+          "kind": "soun",
+          "codec": "mp4a"
+        }
+      ],
+      "androidScreenBrightnessDuringCapture": 1.6,
+      "firstActiveSampleMsAfterStart": 10170,
+      "postRecordingThermalSamples": 6,
+      "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 119924 kb/s, 60.04 fps, 60 tbr, 90k tbn (default)"
+    },
+    "originYuvSmoke": {
+      "start": [
+        39.6,
+        40.5
+      ],
+      "peak": [
+        42.7,
+        41.9
+      ],
+      "seconds": 14.905,
+      "saved": {
+        "frames": 894,
+        "fps": 59.98,
+        "p95Ms": 16.678,
+        "over25ms": 0,
+        "duplicatePts": 0,
+        "maxMs": 16.678
+      },
+      "preview": {
+        "frames": 593,
+        "fps": 59.917,
+        "p95Ms": 16.6649,
+        "gapsOver25ms": 1,
+        "maxMs": 33.3214
+      },
+      "atRecordingSeconds": {
+        "0": [
+          41.4,
+          40.5
+        ]
+      },
+      "guard": false,
+      "severity": 2,
+      "controls": 25,
+      "Mbps": 59.977,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11374,
+      "postRecordingThermalSamples": 6,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": null,
+      "gapsInFirst180s": 0,
+      "gapsOver25msPer30s": [
+        0
+      ]
+    },
+    "originYuvLiveRegular": {
+      "start": [
+        37.5,
+        38
+      ],
+      "peak": [
+        45.3,
+        44.8
+      ],
+      "seconds": 159.12,
+      "saved": {
+        "frames": 9501,
+        "fps": 59.7097,
+        "p95Ms": 16.678,
+        "over25ms": 43,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 9203,
+        "fps": 59.713,
+        "p95Ms": 16.6649,
+        "gapsOver25ms": 47,
+        "maxMs": 33.3395
+      },
+      "atRecordingSeconds": {
+        "0": [
+          38.7,
+          38.3
+        ],
+        "60": [
+          42.5,
+          41.9
+        ],
+        "120": [
+          44,
+          43.7
+        ]
+      },
+      "guard": true,
+      "severity": 3,
+      "controls": 25,
+      "Mbps": 59.997,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11234,
+      "postRecordingThermalSamples": 0,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": {
+        "ms": 172760,
+        "skin": 44.8,
+        "battery": 44.8,
+        "severity": 2,
+        "clock": 0
+      },
+      "gapsInFirst180s": 43,
+      "gapsOver25msPer30s": [
+        0,
+        6,
+        9,
+        5,
+        14,
+        9
+      ]
+    },
+    "originYuvLiveLab": {
+      "start": [
+        37.4,
+        38
+      ],
+      "peak": [
+        45,
+        44.8
+      ],
+      "seconds": 168.973,
+      "saved": {
+        "frames": 10089,
+        "fps": 59.7079,
+        "p95Ms": 16.678,
+        "over25ms": 46,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 9792,
+        "fps": 59.719,
+        "p95Ms": 16.6651,
+        "gapsOver25ms": 48,
+        "maxMs": 49.9722
+      },
+      "atRecordingSeconds": {
+        "0": [
+          39.3,
+          38.2
+        ],
+        "60": [
+          42.2,
+          41.8
+        ],
+        "120": [
+          44,
+          43.6
+        ]
+      },
+      "guard": true,
+      "severity": 3,
+      "controls": 25,
+      "Mbps": 60.015,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.7519685,
+      "firstActiveSampleMsAfterStart": 11364,
+      "postRecordingThermalSamples": 0,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": {
+        "ms": 180733,
+        "skin": 44.8,
+        "battery": 44.8,
+        "severity": 2,
+        "clock": 168958
+      },
+      "gapsInFirst180s": 46,
+      "gapsOver25msPer30s": [
+        1,
+        5,
+        7,
+        7,
+        10,
+        16
+      ]
+    },
+    "originDeclaredVideo": {
+      "start": [
+        40,
+        41.4
+      ],
+      "peak": [
+        44.1,
+        44
+      ],
+      "seconds": 29.91,
+      "saved": {
+        "frames": 1789,
+        "fps": 59.8128,
+        "p95Ms": 16.678,
+        "over25ms": 5,
+        "duplicatePts": 0,
+        "maxMs": 33.345
+      },
+      "preview": {
+        "frames": 1488,
+        "fps": 59.737,
+        "p95Ms": 16.6654,
+        "gapsOver25ms": 7,
+        "maxMs": 33.3291
+      },
+      "atRecordingSeconds": {
+        "0": [
+          41.6,
+          41.7
+        ]
+      },
+      "guard": false,
+      "severity": 2,
+      "controls": 25,
+      "Mbps": 60.981,
+      "runtimeErrors": 0,
+      "decodedPatches": 5,
+      "audio": {
+        "mime": "audio/mp4a-latm",
+        "profile": 2,
+        "sample-rate": 48000,
+        "channel-count": 2,
+        "csd-0": "EZA="
+      },
+      "androidScreenBrightnessDuringCapture": 0.6784314,
+      "firstActiveSampleMsAfterStart": 11633,
+      "postRecordingThermalSamples": 6,
+      "hevc": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "trackRange": 1,
+      "videoFormat": {
+        "mime": "video/hevc",
+        "width": 3840,
+        "height": 2160,
+        "profile": 2,
+        "level": 32768,
+        "frame-rate": 60,
+        "color-standard": 6,
+        "color-transfer": 7,
+        "color-range": 1
+      },
+      "orderedControlsSha256": "2e9fedcf81173e1f0eed31dfcd064a23140cbf27cda2ad37898818b8be0ec852",
+      "androidThumbnailError": "java.lang.IllegalStateException: Required value was null.",
+      "firstSampleAfterEarlyStop": null,
+      "gapsInFirst180s": 5,
+      "gapsOver25msPer30s": [
+        5
+      ]
+    },
+    "samsungOriginWarmVerifiedAuto300": {
+      "start": [
+        37.4,
+        38.0
+      ],
+      "peak": [
+        45.2,
+        45.2
+      ],
+      "seconds": 223.78,
+      "saved": {
+        "frames": 13427,
+        "fps": 60.01834017902884,
+        "p95Ms": 16.666666666666668,
+        "over25ms": 5,
+        "duplicatePts": 0
+      },
+      "preview": {
+        "frames": 13129,
+        "fps": 60.01,
+        "p95Ms": 16.6645,
+        "gapsOver25ms": 2,
+        "maxMs": 33.3228
+      },
+      "atRecordingSeconds": {
+        "0": [
+          37.4,
+          38.2
+        ],
+        "60": [
+          41.9,
+          41.5
+        ],
+        "120": [
+          43.4,
+          43.3
+        ],
+        "180": [
+          44.5,
+          44.5
+        ]
+      },
+      "guard": true,
+      "severity": 3,
+      "controls": 36,
+      "Mbps": 119.917,
+      "runtimeErrors": null,
+      "decodedPatches": 5,
+      "audio": [
+        {
+          "kind": "soun",
+          "codec": "mp4a"
+        }
+      ],
+      "androidScreenBrightnessDuringCapture": 1.5490196,
+      "firstActiveSampleMsAfterStart": 10125,
+      "postRecordingThermalSamples": 6,
+      "stream": "Stream #0:0[0x1](eng): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 3840x2160, 119917 kb/s, 60.02 fps, 60 tbr, 90k tbn (default)"
+    }
+  },
+  "testApkSha256": {
+    "nativeCycleRegularReference": "8e65767b8b73ca6e7b18864d3d38bd9cdf5bb2935e27657c2a2aa86905eddca5",
+    "nativeCycleLabReference": "4f411fa425487ce6e6397a290f65f73d78b92e6ee0cd5ad4f83d0b4eddc436cf",
+    "firstLiveBeforeOrientationCorrection": "fffb1342f2c301e6e1c45fb781a4195a1c6979147524b522d4aa33f8625e1782",
+    "correctedRegular": "6b72679b056a9b0cc8a5c2de56f7d381da9e628e883831c87742cb03d2507797",
+    "correctedLab": "f7c794bed4178aecdca625074693fd396456020d585e269e730e26539475e9c8",
+    "videoStreamHint": "4839f71a4badf3283abc824de30d1463f516e5818299cbba289d6b5f079cb503"
+  },
+  "cameraSubmission": {
+    "originTraceWide": {
+      "framesByStage": {
+        "framework": 3292,
+        "vendor": 3292,
+        "accepted": 3291
+      },
+      "ordinaryCount": 3285,
+      "ordinaryMedians": {
+        "sensorMs": 16.6725,
+        "acceptedBeforeExpectedMs": 46.826,
+        "vendorEntryBeforeExpectedMs": 62.84,
+        "nextFramesAlreadyAccepted": 2,
+        "frameworkToVendorMs": 0.13,
+        "maxBufferRequestMsInPreceding80ms": 1.413
+      },
+      "longIntervals": [
+        {
+          "frame": 3321,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 40.456,
+          "vendorEntryBeforeExpectedMs": 59.727,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.13,
+          "maxBufferRequestMsInPreceding80ms": 2.237
+        },
+        {
+          "frame": 3841,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 52.591,
+          "vendorEntryBeforeExpectedMs": 61.688,
+          "nextFramesAlreadyAccepted": 1,
+          "frameworkToVendorMs": 0.164,
+          "maxBufferRequestMsInPreceding80ms": 5.077
+        },
+        {
+          "frame": 3982,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 35.072,
+          "vendorEntryBeforeExpectedMs": 51.991,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.147,
+          "maxBufferRequestMsInPreceding80ms": 3.667
+        },
+        {
+          "frame": 4038,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 39.971,
+          "vendorEntryBeforeExpectedMs": 62.401,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.11,
+          "maxBufferRequestMsInPreceding80ms": 5.671
+        },
+        {
+          "frame": 4069,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 41.074,
+          "vendorEntryBeforeExpectedMs": 59.509,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.11,
+          "maxBufferRequestMsInPreceding80ms": 3.222
+        },
+        {
+          "frame": 4138,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 39.043,
+          "vendorEntryBeforeExpectedMs": 56.805,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.104,
+          "maxBufferRequestMsInPreceding80ms": 2.199
+        }
+      ],
+      "traceSha256": "8f2ce5d3ae5e6d6ec08a305974ef3c7e88f10f5d0591d42b200a256d2fe9d623",
+      "metadataSha256": "569564b12dec6d48129a4de8cdf51d6ef4cc5da5229e923bb933b3a1c6f3224a"
+    },
+    "originLogicalFull": {
+      "framesByStage": {
+        "framework": 3292,
+        "vendor": 3292,
+        "accepted": 3291
+      },
+      "ordinaryCount": 3284,
+      "ordinaryMedians": {
+        "sensorMs": 16.6725,
+        "acceptedBeforeExpectedMs": 46.617000000000004,
+        "vendorEntryBeforeExpectedMs": 62.534499999999994,
+        "nextFramesAlreadyAccepted": 2.0,
+        "frameworkToVendorMs": 0.134,
+        "maxBufferRequestMsInPreceding80ms": 1.4
+      },
+      "longIntervals": [
+        {
+          "frame": 2250,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 40.331,
+          "vendorEntryBeforeExpectedMs": 54.33,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.22,
+          "maxBufferRequestMsInPreceding80ms": 1.142
+        },
+        {
+          "frame": 2722,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 39.544,
+          "vendorEntryBeforeExpectedMs": 65.278,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.153,
+          "maxBufferRequestMsInPreceding80ms": 4.997
+        },
+        {
+          "frame": 4038,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 42.502,
+          "vendorEntryBeforeExpectedMs": 58.548,
+          "nextFramesAlreadyAccepted": 1,
+          "frameworkToVendorMs": 0.304,
+          "maxBufferRequestMsInPreceding80ms": 9.527
+        },
+        {
+          "frame": 4201,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 45.215,
+          "vendorEntryBeforeExpectedMs": 53.82,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.213,
+          "maxBufferRequestMsInPreceding80ms": 2.535
+        },
+        {
+          "frame": 4445,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 39.699,
+          "vendorEntryBeforeExpectedMs": 53.324,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.151,
+          "maxBufferRequestMsInPreceding80ms": 6.958
+        },
+        {
+          "frame": 4546,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 40.662,
+          "vendorEntryBeforeExpectedMs": 64.418,
+          "nextFramesAlreadyAccepted": 2,
+          "frameworkToVendorMs": 0.132,
+          "maxBufferRequestMsInPreceding80ms": 3.956
+        },
+        {
+          "frame": 5047,
+          "sensorMs": 33.345,
+          "acceptedBeforeExpectedMs": 44.075,
+          "vendorEntryBeforeExpectedMs": 50.453,
+          "nextFramesAlreadyAccepted": 1,
+          "frameworkToVendorMs": 0.238,
+          "maxBufferRequestMsInPreceding80ms": 4.773
+        }
+      ],
+      "traceSha256": "52e1e29fa6880ca9480de700c896302b1ac83871d0d306ecf20dae8230a8163d",
+      "metadataSha256": "a5c3fcd2b5bcbb8fd130f51d30cf325620de70c34596e4c031a40ac71ea57a0f"
+    }
+  },
+  "logicalDirectFailure": {
+    "runtimeErrors": 0,
+    "outputs": [],
+    "thermalStop": false,
+    "recordingTicks": null
+  },
+  "knownValueEncoderTest": {
+    "ramp-base-limited": {
+      "signal": "Stream #0:0: Video: hevc (Main 10), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 640x480, 25 fps, 1200k tbr, 1200k tbn",
+      "barsY": [
+        64,
+        189,
+        314,
+        439,
+        565,
+        690,
+        815,
+        940
+      ],
+      "barsU": [
+        64,
+        192,
+        320,
+        448,
+        576,
+        704,
+        832,
+        960
+      ],
+      "barsV": [
+        960,
+        832,
+        704,
+        576,
+        448,
+        320,
+        192,
+        64
+      ],
+      "headers": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "androidFormatRange": 2
+    },
+    "ramp-base-full": {
+      "signal": "Stream #0:0: Video: hevc (Main 10), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 640x480, 25 fps, 1200k tbr, 1200k tbn",
+      "barsY": [
+        0,
+        146,
+        292,
+        438,
+        585,
+        731,
+        877,
+        1023
+      ],
+      "barsU": [
+        0,
+        146,
+        292,
+        438,
+        585,
+        731,
+        877,
+        1023
+      ],
+      "barsV": [
+        1023,
+        877,
+        731,
+        585,
+        438,
+        292,
+        146,
+        0
+      ],
+      "headers": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "androidFormatRange": 1
+    },
+    "ramp-csc-limited": {
+      "signal": "Stream #0:0: Video: hevc (Main 10), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 640x480, 25 fps, 1200k tbr, 1200k tbn",
+      "barsY": [
+        64,
+        189,
+        314,
+        439,
+        565,
+        690,
+        815,
+        940
+      ],
+      "barsU": [
+        64,
+        192,
+        320,
+        448,
+        576,
+        704,
+        832,
+        960
+      ],
+      "barsV": [
+        960,
+        832,
+        704,
+        576,
+        448,
+        320,
+        192,
+        64
+      ],
+      "headers": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "androidFormatRange": 2
+    },
+    "ramp-csc-full": {
+      "signal": "Stream #0:0: Video: hevc (Main 10), yuv420p10le(pc, bt2020nc/bt2020/arib-std-b67), 640x480, 25 fps, 1200k tbr, 1200k tbn",
+      "barsY": [
+        0,
+        146,
+        292,
+        438,
+        585,
+        731,
+        877,
+        1023
+      ],
+      "barsU": [
+        0,
+        146,
+        292,
+        438,
+        585,
+        731,
+        877,
+        1023
+      ],
+      "barsV": [
+        1023,
+        877,
+        731,
+        585,
+        438,
+        292,
+        146,
+        0
+      ],
+      "headers": {
+        "video_full_range_flag": [
+          1
+        ],
+        "colour_primaries": [
+          9
+        ],
+        "transfer_characteristics": [
+          18
+        ],
+        "matrix_coefficients": [
+          9
+        ]
+      },
+      "androidFormatRange": 1
+    }
+  },
+  "originPatternFull": {
+    "fmt": {
+      "mime": "video/hevc",
+      "width": 3840,
+      "height": 2160,
+      "profile": 2,
+      "level": 32768,
+      "frame-rate": 60,
+      "color-standard": 6,
+      "color-transfer": 7,
+      "color-range": 1
+    },
+    "frames": [
+      {
+        "y": [
+          594,
+          959.0,
+          973
+        ],
+        "u": [
+          500,
+          507.0,
+          513
+        ],
+        "v": [
+          512,
+          516.0,
+          522
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      }
+    ],
+    "samples": 1495,
+    "seconds": 24.925
+  },
+  "originPatternDirect": {
+    "fmt": {
+      "mime": "video/hevc",
+      "width": 3840,
+      "height": 2160,
+      "profile": 2,
+      "level": 32768,
+      "frame-rate": 60,
+      "color-standard": 6,
+      "color-transfer": 7,
+      "color-range": 2
+    },
+    "frames": [
+      {
+        "y": [
+          461,
+          901.0,
+          996
+        ],
+        "u": [
+          484,
+          498.0,
+          509
+        ],
+        "v": [
+          512,
+          521.0,
+          538
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      },
+      {
+        "y": [
+          0,
+          0.0,
+          0
+        ],
+        "u": [
+          512,
+          512.0,
+          512
+        ],
+        "v": [
+          512,
+          512.0,
+          512
+        ]
+      }
+    ],
+    "samples": 1494,
+    "seconds": 24.9083
+  },
+  "cameraOnly": [
+    "publicCameras=[0, 1, 2, 3]",
+    "useCases=[0, 1, 2, 3, 4, 5, 6, 65536, 65537, 65538, 65539, 65540]",
+    "START single",
+    "END single seconds=36.513 intervals=2089 frameHoles=0 over25=9 p50=16.6725 max=33.345 thermal=0",
+    "START mixed",
+    "END mixed seconds=36.528 intervals=2093 frameHoles=0 over25=7 p50=16.6725 max=33.345 thermal=0",
+    "START mixedSession60",
+    "END mixedSession60 seconds=36.526 intervals=2096 frameHoles=0 over25=4 p50=16.6725 max=33.345 thermal=1",
+    "START mixedUse60",
+    "END mixedUse60 seconds=36.521 intervals=2089 frameHoles=0 over25=10 p50=16.6725 max=33.345 thermal=1",
+    "START mixed",
+    "END mixed seconds=36.523 intervals=2089 frameHoles=0 over25=11 p50=16.6725 max=33.345 thermal=1",
+    "START single",
+    "END single seconds=36.527 intervals=2091 frameHoles=0 over25=10 p50=16.6725 max=33.345 thermal=1",
+    "DONE"
+  ],
+  "tenBitSurfaceTests": {
+    "gpu-target-linear": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: buffer=3840x2160 format=54 usage=4503600969614082",
+        "",
+        "INSTRUMENTATION_RESULT: framebuffer=8cd5",
+        "",
+        "INSTRUMENTATION_RESULT: range=1",
+        "",
+        "INSTRUMENTATION_CODE: -1"
+      ],
+      "decoded": {
+        "headers": {
+          "video_full_range_flag": [
+            1
+          ],
+          "colour_primaries": [
+            9
+          ],
+          "transfer_characteristics": [
+            18
+          ],
+          "matrix_coefficients": [
+            9
+          ]
+        },
+        "y": [
+          [
+            0,
+            146,
+            292,
+            438,
+            584,
+            730,
+            877,
+            1023
+          ],
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ]
+        ],
+        "u": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            0,
+            146,
+            292,
+            438,
+            584,
+            730,
+            877,
+            1023
+          ]
+        ],
+        "v": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            1023,
+            877,
+            730,
+            584,
+            438,
+            292,
+            146,
+            0
+          ]
+        ]
+      },
+      "bitstreamSha256": "f501c6e154149e16a70ee216e1bb79251c0857b5aa0bd36466cf5c36ba70e526"
+    },
+    "gpu-window-hlg": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: failure=java.lang.IllegalStateException: Pending dequeue output buffer request cancelled",
+        "",
+        "",
+        "",
+        "\tat android.media.MediaCodec.native_dequeueOutputBuffer(Native Method)",
+        "",
+        "\tat android.media.MediaCodec.dequeueOutputBuffer(MediaCodec.java:4274)",
+        "",
+        "\tat com.mobiledivecontrol.verify.yuvtarget.YuvTarget.render(YuvTarget.java:65)",
+        "",
+        "\tat com.mobiledivecontrol.verify.yuvtarget.YuvTarget.onStart(YuvTarget.java:17)",
+        "",
+        "\tat android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2676)",
+        "",
+        "",
+        "",
+        "INSTRUMENTATION_CODE: 0"
+      ]
+    },
+    "gpu-window-default": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: failure=java.lang.IllegalStateException: Pending dequeue output buffer request cancelled",
+        "",
+        "",
+        "",
+        "\tat android.media.MediaCodec.native_dequeueOutputBuffer(Native Method)",
+        "",
+        "\tat android.media.MediaCodec.dequeueOutputBuffer(MediaCodec.java:4274)",
+        "",
+        "\tat com.mobiledivecontrol.verify.yuvtarget.YuvTarget.render(YuvTarget.java:65)",
+        "",
+        "\tat com.mobiledivecontrol.verify.yuvtarget.YuvTarget.onStart(YuvTarget.java:17)",
+        "",
+        "\tat android.app.Instrumentation$InstrumentationThread.run(Instrumentation.java:2676)",
+        "",
+        "",
+        "",
+        "INSTRUMENTATION_CODE: 0"
+      ]
+    },
+    "gpu-transfer-limited": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: buffer=3840x2160 format=54 usage=4503600969614082",
+        "",
+        "INSTRUMENTATION_RESULT: framebuffer=8cd5",
+        "",
+        "INSTRUMENTATION_RESULT: inputDataSpace=12060000",
+        "",
+        "INSTRUMENTATION_RESULT: range=1",
+        "",
+        "INSTRUMENTATION_CODE: -1"
+      ],
+      "decoded": {
+        "headers": {
+          "video_full_range_flag": [
+            1
+          ],
+          "colour_primaries": [
+            9
+          ],
+          "transfer_characteristics": [
+            18
+          ],
+          "matrix_coefficients": [
+            9
+          ]
+        },
+        "y": [
+          [
+            511,
+            511,
+            511,
+            511,
+            511,
+            511,
+            511,
+            511
+          ],
+          [
+            0,
+            146,
+            292,
+            438,
+            585,
+            731,
+            877,
+            1023
+          ]
+        ],
+        "u": [
+          [
+            0,
+            147,
+            293,
+            439,
+            585,
+            731,
+            877,
+            1023
+          ],
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ]
+        ],
+        "v": [
+          [
+            1023,
+            877,
+            731,
+            585,
+            439,
+            293,
+            147,
+            0
+          ],
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ]
+        ]
+      },
+      "bitstreamSha256": "669a968e84b00af150fc5a0044037b4c535b5c542f501f9ab83423203b8f54a7"
+    },
+    "gpu-transfer-full": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: buffer=3840x2160 format=54 usage=4503600969614082",
+        "",
+        "INSTRUMENTATION_RESULT: framebuffer=8cd5",
+        "",
+        "INSTRUMENTATION_RESULT: inputDataSpace=a060000",
+        "",
+        "INSTRUMENTATION_RESULT: range=1",
+        "",
+        "INSTRUMENTATION_CODE: -1"
+      ],
+      "decoded": {
+        "headers": {
+          "video_full_range_flag": [
+            1
+          ],
+          "colour_primaries": [
+            9
+          ],
+          "transfer_characteristics": [
+            18
+          ],
+          "matrix_coefficients": [
+            9
+          ]
+        },
+        "y": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            0,
+            146,
+            292,
+            438,
+            585,
+            731,
+            877,
+            1023
+          ]
+        ],
+        "u": [
+          [
+            0,
+            146,
+            292,
+            438,
+            585,
+            731,
+            877,
+            1023
+          ],
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ]
+        ],
+        "v": [
+          [
+            1023,
+            877,
+            731,
+            585,
+            438,
+            292,
+            146,
+            0
+          ],
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ]
+        ]
+      },
+      "bitstreamSha256": "304f78e1a3423e2e7919d5285042c9ab555193fe1651deb3abd90754bb0b5198"
+    },
+    "gpu-oriented-limited": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: buffer=3840x2160 format=54 usage=4503600969614082",
+        "",
+        "INSTRUMENTATION_RESULT: framebuffer=8cd5",
+        "",
+        "INSTRUMENTATION_RESULT: inputDataSpace=12060000",
+        "",
+        "INSTRUMENTATION_RESULT: range=1",
+        "",
+        "INSTRUMENTATION_CODE: -1"
+      ],
+      "decoded": {
+        "headers": {
+          "video_full_range_flag": [
+            1
+          ],
+          "colour_primaries": [
+            9
+          ],
+          "transfer_characteristics": [
+            18
+          ],
+          "matrix_coefficients": [
+            9
+          ]
+        },
+        "y": [
+          [
+            0,
+            146,
+            292,
+            438,
+            585,
+            731,
+            877,
+            1023
+          ],
+          [
+            511,
+            511,
+            511,
+            511,
+            511,
+            511,
+            511,
+            511
+          ]
+        ],
+        "u": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            0,
+            147,
+            293,
+            439,
+            585,
+            731,
+            877,
+            1023
+          ]
+        ],
+        "v": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            1023,
+            877,
+            731,
+            585,
+            439,
+            293,
+            147,
+            0
+          ]
+        ]
+      },
+      "bitstreamSha256": "18a8c1dfbc7eb9ea340d92e6bfb9f5a3bc49b8c2dba27cd20dd354ab98f4c913"
+    },
+    "gpu-oriented-full": {
+      "instrumentation": [
+        "INSTRUMENTATION_RESULT: buffer=3840x2160 format=54 usage=4503600969614082",
+        "",
+        "INSTRUMENTATION_RESULT: framebuffer=8cd5",
+        "",
+        "INSTRUMENTATION_RESULT: inputDataSpace=a060000",
+        "",
+        "INSTRUMENTATION_RESULT: range=1",
+        "",
+        "INSTRUMENTATION_CODE: -1"
+      ],
+      "decoded": {
+        "headers": {
+          "video_full_range_flag": [
+            1
+          ],
+          "colour_primaries": [
+            9
+          ],
+          "transfer_characteristics": [
+            18
+          ],
+          "matrix_coefficients": [
+            9
+          ]
+        },
+        "y": [
+          [
+            0,
+            146,
+            292,
+            438,
+            585,
+            731,
+            877,
+            1023
+          ],
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ]
+        ],
+        "u": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            0,
+            146,
+            292,
+            438,
+            585,
+            731,
+            877,
+            1023
+          ]
+        ],
+        "v": [
+          [
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512,
+            512
+          ],
+          [
+            1023,
+            877,
+            731,
+            585,
+            438,
+            292,
+            146,
+            0
+          ]
+        ]
+      },
+      "bitstreamSha256": "6ca582ac56e6246beda368e5ec266afdd5a0a7fc9208918d4a1e800f8e0a758a"
+    }
+  },
+  "recordingWork": {
+    "originLabFull": {
+      "recordingClockMs": 15238,
+      "seconds": 12.710502999951132,
+      "gpuBusyPercent": [
+        43,
+        43,
+        44,
+        43,
+        42,
+        42,
+        42,
+        42,
+        42,
+        41,
+        42,
+        42
+      ],
+      "threadCpuPercent": {
+        "CameraX-camerax": 29.3,
+        "ontrol.depthlab": 18.8,
+        "CameraX-GL Thre": 6.5,
+        "GL-FocusPeak": 5.1,
+        "CXCP-Camera-H": 4.9,
+        "MediaCodec_loop": 4.1,
+        "pool-7-thread-1": 3.9,
+        "CameraX-core_ca": 3.8,
+        "HeapTaskDaemon": 3.3,
+        "RenderThread": 2.8,
+        "binder:19804_4": 2.7,
+        "binder:19804_1": 2.3,
+        "binder:19804_3": 1.7,
+        "binder:19804_6": 1.6,
+        "Jit thread pool": 1.4,
+        "binder:19804_8": 1.2,
+        "CodecLooper": 1.1,
+        "binder:19804_5": 1.1,
+        "CameraDeviceExe": 1.1,
+        "C2NodeImpl": 1.0,
+        "FinalizerDaemon": 0.7,
+        "DefaultDispatch": 0.6,
+        "binder:19804_2": 0.2,
+        "atchedCameraRun": 0.2,
+        "binder:19804_7": 0.2,
+        "DefaultExecutor": 0.2,
+        "CXCP-01": 0.2,
+        "CXCP-02": 0.2,
+        "CXCP-03": 0.2,
+        "CXCP-05": 0.2,
+        "CXCP-06": 0.2,
+        "CXCP-04": 0.1
+      }
+    },
+    "originRegularFull": {
+      "recordingClockMs": 12770,
+      "seconds": 12.71488980005961,
+      "gpuBusyPercent": [
+        45,
+        44,
+        43,
+        43,
+        43,
+        42,
+        42,
+        42,
+        42,
+        41,
+        43,
+        42
+      ],
+      "threadCpuPercent": {
+        "CameraX-camerax": 28.3,
+        "biledivecontrol": 18.4,
+        "CameraX-GL Thre": 6.6,
+        "GL-FocusPeak": 5.1,
+        "CXCP-Camera-H": 4.8,
+        "pool-7-thread-1": 4.4,
+        "MediaCodec_loop": 3.9,
+        "CameraX-core_ca": 3.7,
+        "HeapTaskDaemon": 3.2,
+        "RenderThread": 2.9,
+        "binder:3498_6": 2.4,
+        "binder:3498_8": 2.1,
+        "binder:3498_1": 2.0,
+        "binder:3498_4": 1.9,
+        "binder:3498_5": 1.7,
+        "Jit thread pool": 1.4,
+        "CodecLooper": 1.2,
+        "binder:3498_7": 1.1,
+        "CameraDeviceExe": 1.0,
+        "C2NodeImpl": 1.0,
+        "FinalizerDaemon": 0.6,
+        "DefaultDispatch": 0.3,
+        "atchedCameraRun": 0.2,
+        "CXCP-01": 0.2,
+        "CXCP-02": 0.2,
+        "CXCP-03": 0.2,
+        "CXCP-04": 0.2,
+        "CXCP-05": 0.2,
+        "CXCP-06": 0.2,
+        "ReferenceQueueD": 0.1,
+        "queued-work-loo": 0.1,
+        "DefaultExecutor": 0.1
+      }
+    },
+    "originYuvLiveLab": {
+      "recordingClockMs": 15405,
+      "seconds": 12.735136899980716,
+      "gpuBusyPercent": [
+        31,
+        31,
+        31,
+        31,
+        32,
+        31,
+        30,
+        31,
+        32,
+        31,
+        32,
+        31
+      ],
+      "threadCpuPercent": {
+        "CameraX-camerax": 28.3,
+        "ontrol.depthlab": 17.3,
+        "UhdYuvWriter": 6.6,
+        "GL-FocusPeak": 5.3,
+        "CXCP-Camera-H": 5.1,
+        "pool-7-thread-1": 4.3,
+        "MediaCodec_loop": 4.1,
+        "HeapTaskDaemon": 3.7,
+        "CameraX-core_ca": 3.6,
+        "binder:18886_3": 2.8,
+        "RenderThread": 2.6,
+        "binder:18886_2": 2.5,
+        "Thread-1790": 2.2,
+        "binder:18886_A": 1.7,
+        "binder:18886_8": 1.6,
+        "Jit thread pool": 1.3,
+        "binder:18886_6": 1.3,
+        "CameraDeviceExe": 1.2,
+        "C2NodeImpl": 1.2,
+        "binder:18886_9": 1.0,
+        "FinalizerDaemon": 0.8,
+        "DefaultDispatch": 0.6,
+        "binder:18886_4": 0.3,
+        "atchedCameraRun": 0.2,
+        "DefaultExecutor": 0.2,
+        "CXCP-01": 0.2,
+        "CXCP-02": 0.2,
+        "CXCP-03": 0.2,
+        "CXCP-04": 0.2,
+        "CXCP-05": 0.2,
+        "CXCP-06": 0.2,
+        "binder:18886_5": 0.2,
+        "ReferenceQueueD": 0.1,
+        "queued-work-loo": 0.1
+      }
+    },
+    "originYuvLiveRegular": {
+      "recordingClockMs": 104786,
+      "seconds": 12.795474500046112,
+      "gpuBusyPercent": [
+        32,
+        31,
+        32,
+        31,
+        32,
+        31,
+        32,
+        31,
+        31,
+        32,
+        31,
+        32
+      ],
+      "threadCpuPercent": {
+        "CameraX-camerax": 31.4,
+        "biledivecontrol": 16.6,
+        "UhdYuvWriter": 7.3,
+        "GL-FocusPeak": 5.7,
+        "CXCP-Camera-H": 4.8,
+        "pool-7-thread-1": 4.4,
+        "MediaCodec_loop": 4.4,
+        "CameraX-core_ca": 4.0,
+        "HeapTaskDaemon": 3.9,
+        "RenderThread": 3.0,
+        "binder:27220_4": 2.4,
+        "Thread-7123": 2.3,
+        "binder:27220_5": 2.2,
+        "binder:27220_7": 1.9,
+        "binder:27220_3": 1.8,
+        "binder:27220_8": 1.6,
+        "binder:27220_6": 1.3,
+        "binder:27220_9": 1.3,
+        "C2NodeImpl": 1.3,
+        "CameraDeviceExe": 1.2,
+        "FinalizerDaemon": 0.8,
+        "DefaultDispatch": 0.4,
+        "Jit thread pool": 0.2,
+        "CXCP-04": 0.2,
+        "binder:27220_2": 0.2,
+        "atchedCameraRun": 0.2,
+        "DefaultExecutor": 0.2,
+        "CXCP-02": 0.2,
+        "CXCP-03": 0.2,
+        "CXCP-05": 0.2,
+        "CXCP-06": 0.2,
+        "Profile Saver": 0.1,
+        "queued-work-loo": 0.1,
+        "CXCP-01": 0.1
+      }
+    }
+  },
+  "savedFramingAndColor": {
+    "originYuvLiveLab-vs-originLabFull": {
+      "reference": "originLabFull",
+      "test": "originYuvLiveLab",
+      "areaDownsample": [
+        192,
+        108
+      ],
+      "keyframeIndex": 2,
+      "planes": [
+        {
+          "plane": "Y",
+          "correlation": {
+            "original": 0.65222,
+            "horizontal": -0.25172,
+            "vertical": -0.29852,
+            "both": 0.19397
+          },
+          "referenceP01MedianP99": [
+            8,
+            383,
+            888
+          ],
+          "testP01MedianP99": [
+            13,
+            419,
+            1023
+          ]
+        },
+        {
+          "plane": "U",
+          "correlation": {
+            "original": 0.54141,
+            "horizontal": 0.36447,
+            "vertical": -0.16168,
+            "both": -0.19432
+          },
+          "referenceP01MedianP99": [
+            483,
+            506,
+            553
+          ],
+          "testP01MedianP99": [
+            489,
+            509,
+            544
+          ]
+        },
+        {
+          "plane": "V",
+          "correlation": {
+            "original": 0.34365,
+            "horizontal": 0.20758,
+            "vertical": -0.03136,
+            "both": -0.14197
+          },
+          "referenceP01MedianP99": [
+            494,
+            512,
+            523
+          ],
+          "testP01MedianP99": [
+            495,
+            511,
+            526
+          ]
+        }
+      ]
+    },
+    "originYuvLiveRegular-vs-originRegularFull": {
+      "reference": "originRegularFull",
+      "test": "originYuvLiveRegular",
+      "areaDownsample": [
+        192,
+        108
+      ],
+      "keyframeIndex": 2,
+      "planes": [
+        {
+          "plane": "Y",
+          "correlation": {
+            "original": 0.71752,
+            "horizontal": -0.32766,
+            "vertical": -0.24713,
+            "both": 0.24443
+          },
+          "referenceP01MedianP99": [
+            9,
+            448,
+            1023
+          ],
+          "testP01MedianP99": [
+            12,
+            465,
+            1023
+          ]
+        },
+        {
+          "plane": "U",
+          "correlation": {
+            "original": 0.67494,
+            "horizontal": 0.37567,
+            "vertical": -0.21575,
+            "both": -0.15704
+          },
+          "referenceP01MedianP99": [
+            480,
+            505,
+            545
+          ],
+          "testP01MedianP99": [
+            488,
+            508,
+            555
+          ]
+        },
+        {
+          "plane": "V",
+          "correlation": {
+            "original": 0.59755,
+            "horizontal": 0.32496,
+            "vertical": -0.07608,
+            "both": -0.14913
+          },
+          "referenceP01MedianP99": [
+            494,
+            513,
+            525
+          ],
+          "testP01MedianP99": [
+            491,
+            512,
+            525
+          ]
+        }
+      ]
+    }
+  },
+  "onDeviceHardwareDecode": {
+    "originLabFull-playback": [
+      "INSTRUMENTATION_RESULT: codec=c2.qti.hevc.decoder",
+      "INSTRUMENTATION_RESULT: format={max-height=4320, sar-width=1, color-format=21, mime=video/raw, hdr-static-info=java.nio.HeapByteBuffer[pos=0 lim=25 cap=25], stride=3840, color-standard=6, feature-secure-playback=0, color-transfer=7, sar-height=1, crop-bottom=2159, color-range=1, crop-top=0, rotation-degrees=0, frame-rate=1, height=2160, crop-right=3839, slice-height=2176, image-data=java.nio.HeapByteBuffer[pos=0 lim=104 cap=104], timeUs=0, priority=4, hdr10-plus-info=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0], max-width=8192, crop-left=0, width=3840}",
+      "INSTRUMENTATION_RESULT: pictures=5",
+      "INSTRUMENTATION_CODE: -1"
+    ],
+    "originYuvLiveLab-playback": [
+      "INSTRUMENTATION_RESULT: codec=c2.qti.hevc.decoder",
+      "INSTRUMENTATION_RESULT: format={max-height=4320, sar-width=1, color-format=21, mime=video/raw, hdr-static-info=java.nio.HeapByteBuffer[pos=0 lim=25 cap=25], stride=3840, color-standard=6, feature-secure-playback=0, color-transfer=7, sar-height=1, crop-bottom=2159, color-range=1, crop-top=0, rotation-degrees=0, frame-rate=1, height=2160, crop-right=3839, slice-height=2176, image-data=java.nio.HeapByteBuffer[pos=0 lim=104 cap=104], timeUs=0, priority=4, hdr10-plus-info=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0], max-width=8192, crop-left=0, width=3840}",
+      "INSTRUMENTATION_RESULT: pictures=5",
+      "INSTRUMENTATION_CODE: -1"
+    ],
+    "originYuvLiveRegular-playback": [
+      "INSTRUMENTATION_RESULT: codec=c2.qti.hevc.decoder",
+      "INSTRUMENTATION_RESULT: format={max-height=4320, sar-width=1, color-format=21, mime=video/raw, hdr-static-info=java.nio.HeapByteBuffer[pos=0 lim=25 cap=25], stride=3840, color-standard=6, feature-secure-playback=0, color-transfer=7, sar-height=1, crop-bottom=2159, color-range=1, crop-top=0, rotation-degrees=0, frame-rate=1, height=2160, crop-right=3839, slice-height=2176, image-data=java.nio.HeapByteBuffer[pos=0 lim=104 cap=104], timeUs=0, priority=4, hdr10-plus-info=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0], max-width=8192, crop-left=0, width=3840}",
+      "INSTRUMENTATION_RESULT: pictures=5",
+      "INSTRUMENTATION_CODE: -1"
+    ],
+    "originYuvSmoke-playback": [
+      "INSTRUMENTATION_RESULT: codec=c2.qti.hevc.decoder",
+      "INSTRUMENTATION_RESULT: format={max-height=4320, sar-width=1, color-format=21, mime=video/raw, hdr-static-info=java.nio.HeapByteBuffer[pos=0 lim=25 cap=25], stride=3840, color-standard=6, feature-secure-playback=0, color-transfer=7, sar-height=1, crop-bottom=2159, color-range=1, crop-top=0, rotation-degrees=0, frame-rate=1, height=2160, crop-right=3839, slice-height=2176, image-data=java.nio.HeapByteBuffer[pos=0 lim=104 cap=104], timeUs=0, priority=4, hdr10-plus-info=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0], max-width=8192, crop-left=0, width=3840}",
+      "INSTRUMENTATION_RESULT: pictures=5",
+      "INSTRUMENTATION_CODE: -1"
+    ]
+  },
+  "duringNativeCooldown": {
+    "AC powered": "false",
+    "USB powered": "true",
+    "Wireless powered": "false",
+    "Max charging current": "0",
+    "Charge counter": "4049100",
+    "status": "5",
+    "health": "2",
+    "level": "100",
+    "voltage": "4417",
+    "temperature": "429",
+    "current now": "-129687",
+    "charge counter": "4049100"
+  },
+  "stationaryFocusNewRenderer": {
+    "originHdrLensRegular": [
+      {
+        "dial": "AF",
+        "medianDiopters": 2.33644867,
+        "modes": [
+          3
+        ],
+        "resultCount": 88,
+        "decodedVideoFrames": 123,
+        "mp4Sha256": "bc8b0571ee1ad5df1a53bb08648e78f6db04c33b286c1b16f407364b5b0f3cb4"
+      },
+      {
+        "dial": "1.000",
+        "medianDiopters": 1.10312235,
+        "modes": [
+          0
+        ],
+        "resultCount": 89,
+        "decodedVideoFrames": 123,
+        "mp4Sha256": "f5385758089eb992a510f9bfd40a3ae8f95c2d72cd2fd0eed85880a9dfa7c28e"
+      },
+      {
+        "dial": "0.000",
+        "medianDiopters": 16.9711132,
+        "modes": [
+          0
+        ],
+        "resultCount": 89,
+        "decodedVideoFrames": 122,
+        "mp4Sha256": "9e01e343197ed2d774134ad8a877ba19d06a5df2d228e6d0ea948552d174a5c3"
+      },
+      {
+        "dial": "AF",
+        "medianDiopters": 3.23624611,
+        "modes": [
+          3
+        ],
+        "resultCount": 89,
+        "decodedVideoFrames": 123,
+        "mp4Sha256": "925ec3b1d6c1234af277a25903fabf3a7413823d1696209067b226c1c5799cdf"
+      }
+    ],
+    "originHdrLensLab": [
+      {
+        "dial": "AF",
+        "medianDiopters": 2.47524738,
+        "modes": [
+          3
+        ],
+        "resultCount": 89,
+        "decodedVideoFrames": 123,
+        "mp4Sha256": "f69a87b910f810b2de2a7c9163b605bdb82820711b0f46ad80516eac73f137a3"
+      },
+      {
+        "dial": "1.000",
+        "medianDiopters": 1.10312235,
+        "modes": [
+          0
+        ],
+        "resultCount": 89,
+        "decodedVideoFrames": 123,
+        "mp4Sha256": "2241451c9e0fe886c12405fd5f727ef8abdcccfc6d94458e5a8db12f7a6ff266"
+      },
+      {
+        "dial": "0.000",
+        "medianDiopters": 16.9711132,
+        "modes": [
+          0
+        ],
+        "resultCount": 90,
+        "decodedVideoFrames": 122,
+        "mp4Sha256": "f8cd0238ea22b25335e8c926142a72c1b149aab5a59ed3cb7f45ed861a2aa85f"
+      },
+      {
+        "dial": "AF",
+        "medianDiopters": 2.71002698,
+        "modes": [
+          3
+        ],
+        "resultCount": 90,
+        "decodedVideoFrames": 122,
+        "mp4Sha256": "5fa37a459df1b23f5fe9fcfc856adbfe0ac9f886ea67abab49df406d81ef347c"
+      }
+    ]
+  },
+  "cameraStreamVariants": [
+    "publicCameras=[0, 1, 2, 3]",
+    "useCases=[0, 1, 2, 3, 4, 5, 6, 65536, 65537, 65538, 65539, 65540]",
+    "recommended use=1 private=unavailable",
+    "recommended use=8 private=unavailable",
+    "START baseline",
+    "END baseline seconds=25.53 intervals=1437 frameHoles=0 over25=3 p50=16.6725 max=33.345 thermal=1",
+    "START snapshot",
+    "END snapshot seconds=25.523 intervals=1435 frameHoles=0 over25=5 p50=16.6725 max=33.345 thermal=1",
+    "START crop",
+    "END crop seconds=25.515 intervals=1434 frameHoles=0 over25=6 p50=16.6725 max=33.345 thermal=2",
+    "START burst",
+    "END burst seconds=25.51 intervals=1437 frameHoles=0 over25=3 p50=16.6725 max=33.345 thermal=2",
+    "START baseline",
+    "END baseline seconds=25.508 intervals=1435 frameHoles=0 over25=3 p50=16.6725 max=33.345 thermal=2",
+    "DONE"
+  ],
+  "driverTuningObservedIncludingStartup": {
+    "stream-hal": [
+      {
+        "mode": 14,
+        "sensor": "NORMAL(0)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 5
+      },
+      {
+        "mode": 11,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 15
+      }
+    ],
+    "originYuvLiveLab-live-tuning": [
+      {
+        "mode": 14,
+        "sensor": "NORMAL(0)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 1
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 3
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "HLG(36)",
+        "logLines": 1870
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "HLG(36)",
+        "logLines": 1871
+      }
+    ],
+    "originYuvLiveRegular-live-tuning": [
+      {
+        "mode": 14,
+        "sensor": "NORMAL(0)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 1
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 3
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "HLG(36)",
+        "logLines": 1803
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "HLG(36)",
+        "logLines": 1804
+      }
+    ],
+    "originDeclaredVideo-tuning": [
+      {
+        "mode": 14,
+        "sensor": "NORMAL(0)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 1
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "None(0)",
+        "logLines": 3
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_preview(8)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "HLG(36)",
+        "logLines": 2563
+      },
+      {
+        "mode": 10,
+        "sensor": "IDCG_DSG_ADC(2)",
+        "useCase": "Third_party_video(10)",
+        "feature1": "ADRC(2)",
+        "feature2": "None(0)",
+        "scene": "HLG(36)",
+        "logLines": 2564
+      }
+    ]
+  },
+  "correctedCandidateUnitTests": {
+    "testDebugUnitTest": {
+      "tests": 316,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0
+    },
+    "testDepthLabUnitTest": {
+      "tests": 318,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0
+    },
+    "testReleaseUnitTest": {
+      "tests": 316,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0
+    },
+    "test": {
+      "tests": 657,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0
+    }
+  },
+  "priorLiveFocusSameOriginalPackages": {
+    "regular": {
+      "focus": [
+        {
+          "dial": "AF",
+          "medianDiopters": 2.63852239,
+          "samples": 90,
+          "afModes": [
+            3
+          ],
+          "framesDecoded": 3
+        },
+        {
+          "dial": "1.000",
+          "medianDiopters": 1.10312235,
+          "samples": 89,
+          "afModes": [
+            0
+          ],
+          "framesDecoded": 3
+        },
+        {
+          "dial": "0.000",
+          "medianDiopters": 16.9711132,
+          "samples": 85,
+          "afModes": [
+            0
+          ],
+          "framesDecoded": 3
+        },
+        {
+          "dial": "AF",
+          "medianDiopters": 2.33644867,
+          "samples": 89,
+          "afModes": [
+            3
+          ],
+          "framesDecoded": 3
+        }
+      ],
+      "apk": "e134776520fc39a6f5c0c18162909bf88cda10ba606a22e3fe7d7713b4e4ad0f",
+      "cameraPrefs": "998135ad76d3c5457f48526ff59ccc97a529f68c26f3144a2f735aec0e976794",
+      "opticalCalibration": "663ce6cf5f36986343e7fda24a105b09f792bb2090678a80168b4be3f5901176"
+    },
+    "lab": {
+      "focus": [
+        {
+          "dial": "AF",
+          "medianDiopters": 2.40384626,
+          "samples": 89,
+          "afModes": [
+            3
+          ],
+          "framesDecoded": 3
+        },
+        {
+          "dial": "1.000",
+          "medianDiopters": 1.10312235,
+          "samples": 90,
+          "afModes": [
+            0
+          ],
+          "framesDecoded": 3
+        },
+        {
+          "dial": "0.000",
+          "medianDiopters": 16.9711132,
+          "samples": 90,
+          "afModes": [
+            0
+          ],
+          "framesDecoded": 3
+        },
+        {
+          "dial": "AF",
+          "medianDiopters": 2.40384626,
+          "samples": 90,
+          "afModes": [
+            3
+          ],
+          "framesDecoded": 3
+        }
+      ],
+      "apk": "95eea5d75212deb3cda46058a21648632a91e65e7d816391953ac6e54d1d5ed1",
+      "cameraPrefs": "00eec10d1a0b033815e96f6068fd3b42214c9a550bc01ab0a3cc17eb000d75bc",
+      "opticalCalibration": "663ce6cf5f36986343e7fda24a105b09f792bb2090678a80168b4be3f5901176"
+    },
+    "legacyApk": "b83d69b206a6d412eb5ac2b186e5813dfbb77bec29705d3a118aef42188a3a6c",
+    "restoredDisplay": {
+      "stay_on_while_plugged_in": "0",
+      "screen_off_timeout": "30000",
+      "screen_brightness_mode": "1",
+      "screen_brightness": "117"
+    }
+  },
+  "verifiedAfterRun": {
+    "display": {
+      "stay_on_while_plugged_in": "0",
+      "screen_off_timeout": "30000",
+      "screen_brightness_mode": "1",
+      "screen_brightness": "117"
+    },
+    "packages": {
+      "regular": {
+        "apkSha256": "e134776520fc39a6f5c0c18162909bf88cda10ba606a22e3fe7d7713b4e4ad0f",
+        "cameraPreferencesSha256": "998135ad76d3c5457f48526ff59ccc97a529f68c26f3144a2f735aec0e976794",
+        "opticalCalibrationSha256": "663ce6cf5f36986343e7fda24a105b09f792bb2090678a80168b4be3f5901176"
+      },
+      "lab": {
+        "apkSha256": "95eea5d75212deb3cda46058a21648632a91e65e7d816391953ac6e54d1d5ed1",
+        "cameraPreferencesSha256": "00eec10d1a0b033815e96f6068fd3b42214c9a550bc01ab0a3cc17eb000d75bc",
+        "opticalCalibrationSha256": "663ce6cf5f36986343e7fda24a105b09f792bb2090678a80168b4be3f5901176"
+      }
+    },
+    "november22ApkSha256": "b83d69b206a6d412eb5ac2b186e5813dfbb77bec29705d3a118aef42188a3a6c",
+    "temporaryHelpersRemoved": [
+      "com.mobiledivecontrol.verify.originrange",
+      "com.mobiledivecontrol.verify.gapfinishregular",
+      "com.mobiledivecontrol.verify.gapfinishlab",
+      "com.mobiledivecontrol.verify.yuvtarget",
+      "com.mobiledivecontrol.verify.yuvtransfer",
+      "com.mobiledivecontrol.verify.streamorigin",
+      "com.mobiledivecontrol.verify.playback",
+      "com.mobiledivecontrol.verify.hdrfocusregular",
+      "com.mobiledivecontrol.verify.hdrfocuslab",
+      "com.mobiledivecontrol.verify.stockhdr",
+      "com.mobiledivecontrol.verify.stockui"
+    ],
+    "samsungPreset": {
+      "size": "UHD (60 fps)",
+      "Log": "On",
+      "HDR": "Disabled",
+      "focus": "Manual Focus 0.00"
+    },
+    "deviceThermalAfterTests": {
+      "skin": 42.1,
+      "battery": 43.8,
+      "severity": 3
+    }
+  },
+  "archivedDiagnosticsPerTest": {
+    "originTraceWide": 10,
+    "originLogicalFull": 10,
+    "originEncoderCsc": 10,
+    "originLogicalDirect": 4,
+    "originPatternFull": 10,
+    "originPatternDirect": 10,
+    "originRegularFull": 10,
+    "originYuvSmoke": 10,
+    "originYuvLiveRegular": 10,
+    "originDeclaredVideo": 10,
+    "originLabFull": 10,
+    "originYuvLiveLab": 10
+  }
+}

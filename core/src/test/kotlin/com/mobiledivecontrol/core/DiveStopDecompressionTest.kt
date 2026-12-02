@@ -48,7 +48,7 @@ class DiveStopDecompressionTest {
             phase = DiveStopPhase.Complete, stopElapsedMs = 180000), stopPresentation = DiveStopPresentation.Dismissed,
             decompression = DecompressionState(history = DecoHistory.Tracking,
                 readings = DecoReadings(0, 2.0, 0.0, false, 0.0)))
-        assertTrue(profile.stopExpanded)
+        assertTrue(profile.stopExpanded(housingConnected = false))
         val state = AppState(diveProfile = profile)
         assertEquals(state, reduceDiveSettings(state, DiveSettingsCommand.AcknowledgeStop).state)
     }
