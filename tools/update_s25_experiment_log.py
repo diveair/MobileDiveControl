@@ -67,6 +67,45 @@ def update(completed=None):
         update_register(completed)
 
 
+def shutter_reading(arm, variant, data, previous):
+    fallback = " / ".join((data.get("shutter") or "").split()) or "—"
+    if not data.get("clip"):
+        return fallback
+    if previous and previous.endswith(" (HAL)"):
+        fallback = previous
+    if variant == "samsung":
+        marker = arm / "shutter-uptime"
+        if not marker.is_file():
+            return fallback
+        shutter = float(marker.read_text().strip())
+    else:
+        observer = arm / (variant + "-test")
+        if not observer.is_file():
+            return fallback
+        marker = re.search(r"^INSTRUMENTATION_RESULT: shutterElapsedMs=(\d+)$",
+                           observer.read_text(encoding="utf-8"), re.M)
+        if not marker:
+            return fallback
+        shutter = int(marker[1]) / 1000
+    def pair(skin, battery):
+        if all(re.fullmatch(r"\d{1,2}(?:\.\d)?", value) and float(value) > 0 for value in (skin, battery)):
+            return f"{float(skin):.1f} / {float(battery):.1f} (HAL)"
+        return fallback
+    synchronous = arm / "synchronous-temperature.tsv"
+    if synchronous.is_file():
+        for line in synchronous.read_text().splitlines()[1:]:
+            fields = line.split()
+            if len(fields) == 6 and fields[0] == "0" and shutter-1.5 <= float(fields[1]) <= float(fields[2]) <= shutter+1.5:
+                return pair(fields[5], fields[4])
+    gate = arm / "pre-shutter-hal"
+    if gate.is_file():
+        for line in reversed(gate.read_text().splitlines()):
+            fields = line.split()
+            if len(fields) == 3 and 0 <= shutter-float(fields[0]) <= 1.5:
+                return pair(fields[1], fields[2])
+    return fallback
+
+
 def update_register(completed):
     original = ledger.read_text(encoding="utf-8")
     assert original.count(begin) == original.count(end) == 1
@@ -96,7 +135,9 @@ def update_register(completed):
         variant = data.get("variant", "samsung")
         windows = data.get("windows", {})
         power = data.get("power") or windows.get("480") or windows.get("55") or {}
-        shutter = " / ".join((data.get("shutter") or "").split()) or "—"
+        previous_row = entries.get(path.parent.name)
+        previous_shutter = previous_row.split("|")[4].strip() if previous_row else None
+        shutter = shutter_reading(path.parent, variant, data, previous_shutter)
         preview_gaps = data.get("preview", {}).get("longPct")
         gaps = clip.get("over25ms", clip.get("intervalsOver25ms"))
         intervals = clip.get("intervals", clip.get("frames", 1) - 1)
@@ -115,7 +156,6 @@ def update_register(completed):
         duration = f"{clip['seconds']:.2f}" if clip else "—"
         preview = f"{preview_gaps:.3f}%" if preview_gaps is not None else "—"
         saved = f"{gaps:,} / {intervals:,}" if gaps is not None else "—"
-        previous_row = entries.get(path.parent.name)
         date = (previous_row.split("|")[1].strip() if previous_row
                 else datetime.fromtimestamp(path.stat().st_mtime).date().isoformat())
         camera = {"regular": "DiveControl", "lab": "Depth Lab", "samsung": "Samsung"}[variant]
