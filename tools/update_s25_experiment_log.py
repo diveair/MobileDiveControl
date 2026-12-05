@@ -1,8 +1,13 @@
 """Append or refresh S25 measurement rows. Run with saved benchmark summary.json paths."""
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import date, datetime
+import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 
 workspace = Path(__file__).resolve().parents[1]
 ledger = workspace / "docs/performance/S25_UHD60_EXPERIMENT_REVIEW.md"
@@ -10,7 +15,59 @@ begin = "<!-- s25-run-register -->"
 end = "<!-- /s25-run-register -->"
 
 
+@contextmanager
+def ledger_lock():
+    # The measurement process and the reviewer can finish at the same time.
+    key = hashlib.sha256(os.path.normcase(str(ledger.resolve())).encode()).hexdigest()
+    with (Path(tempfile.gettempdir()) / f"s25-ledger-{key}.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield  # Closing the file also releases the OS lock after an exception.
+
+
+def replace_ledger(content):
+    temporary = ledger.with_suffix(".md.tmp")
+    temporary.write_text(content, encoding="utf-8", newline="\n")
+    temporary.replace(ledger)
+
+
+def decision(title, observation, outcome, day=None):
+    for field in (title, observation, outcome):
+        if not field.strip() or any(c in field for c in "|\r\n"):
+            raise ValueError("Each decision needs three nonempty, single-line table cells.")
+    day = day or date.today()
+    heading = f"### Engineering decisions for {day:%B} {day.day}, {day.year}"
+    with ledger_lock():
+        original = ledger.read_text(encoding="utf-8")
+        text = original
+        if heading not in text.splitlines():
+            marker = "### Unplugged run register"
+            assert text.count(marker) == 1
+            table = "| # | Experiment | What the S25 measured | Outcome |\n|---:|---|---|---|"
+            text = text.replace(marker, f"{heading}\n\n{table}\n\n{marker}")
+        start = text.index("|---:", text.index(heading+"\n"))
+        stop = text.index("\n\n", start)
+        rows = re.findall(r"^\| (\d+) \| (.*?) \| (.*?) \| (.*?) \|$", text[start:stop], re.M)
+        for _, name, prior_observation, prior_outcome in rows:
+            if name == title:
+                if (prior_observation, prior_outcome) != (observation, outcome):
+                    raise ValueError("This title already records different evidence. Give the follow-up its own title.")
+                return
+        number = int(rows[-1][0]) + 1 if rows else 1
+        replace_ledger(text[:stop]+f"\n| {number} | {title} | {observation} | {outcome} |"+text[stop:])
+
+
 def update(completed=None):
+    with ledger_lock():
+        update_register(completed)
+
+
+def update_register(completed):
     original = ledger.read_text(encoding="utf-8")
     assert original.count(begin) == original.count(end) == 1
     head, rest = original.split(begin)
@@ -72,13 +129,13 @@ def update(completed=None):
     lines.extend(entries.values())
     revised = head + begin + "\n" + "\n".join(lines) + "\n" + end + tail
     if original != revised:
-        temporary = ledger.with_suffix(".md.tmp")
-        temporary.write_text(revised, encoding="utf-8", newline="\n")
-        temporary.replace(ledger)
+        replace_ledger(revised)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:]:
+    if sys.argv[1:2] == ["--decision"]:
+        decision(*sys.argv[2:])
+    elif sys.argv[1:]:
         for record in sys.argv[1:]:
             update(Path(record))
     else:
