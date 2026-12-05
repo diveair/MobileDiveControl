@@ -9,7 +9,7 @@ The target is sustained rear 1× UHD60 with a smoother viewfinder and saved movi
 - **Preview timing improved.** Presenting frames on camera arrival and matching the widescreen preview reduced long wired preview intervals from 11.79% to 0.50%. Reusing hardware packet lengths reduced recorder CPU and saved about 0.25 W in short regular-app tests.
 - **Both endurance runs stopped early.** The packet writer reached the severe-temperature guard after 330.58 s in regular DiveControl and 325.49 s in Depth Lab. Direct P010 conversion and earlier buffer release saved power but introduced more movie gaps. The sampled exposure meter gave inconsistent results across packages.
 - **Before recording**, the 55-second HDR viewfinder checks measured 4.459 W in DiveControl and 3.509 W in Samsung. The earlier recording windows measured 6.189 W and 4.089 W. The handset started at different temperatures and Samsung applied HDR display boost. These are whole-phone readings. [Qualification measurements and frame timing](S25_UHD60_UNPLUGGED_EVIDENCE.zip)
-- **Sustained Samsung reference.** From 34.3 °C skin and 34.0 °C battery at the shutter, battery temperature rose 8.6 °C in eight minutes. The preview had 0.782% of intervals over 25 ms. The saved movie had 5 such intervals out of 29,500. The regular DiveControl short control reached the same starting sensor readings. Its 68.30 s movie had 10 long intervals out of 4,064. [Recorded runs](#unplugged-run-register)
+- **Matched regular DiveControl and Samsung recordings.** Both started at 34.3 °C skin and 34.0 °C battery. At four minutes, the battery had risen 9.4 °C in DiveControl and 5.9 °C in Samsung. DiveControl reached the test guard and saved 292.58 s with 104 long movie intervals out of 17,274 and 2.757% long preview intervals. Samsung completed eight minutes with an 8.6 °C battery rise. Its movie had 5 long intervals out of 29,500 and its preview had 0.782% over 25 ms. [Recorded runs](#unplugged-run-register)
 - **Both apps still require verification** against Samsung in repeated, matched, unplugged eight-minute recordings. The run register and qualification checks below track those results.
 
 ### Engineering decisions for December 4, 2026
@@ -79,6 +79,20 @@ The target is sustained rear 1× UHD60 with a smoother viewfinder and saved movi
 
 Entries 1–2 use the [preview isolation measurements](../../artifacts/s25-preview-diagnosis-2026-12-04/report.md). Entries 3–6 use the [preview, saved-file and unplugged results](../../artifacts/s25-preview-handoff-2026-12-04/report.md). The later entries use the [candidate measurements](../../artifacts/s25-unplugged-thermal-target-2026-12-04/report.md) and the [build and feature checks](../../artifacts/s25-unplugged-thermal-target-2026-12-04/candidate-checks.json).
 
+### Engineering decisions for December 5, 2026
+
+| # | Experiment | What the S25 measured | Outcome |
+|---:|---|---|---|
+| 1 | Exclude the separate camera-output measurement | outputDemand1 did not return all four verified windows. The camera probe has its own operating log and was isolated from the two user apps. | Exclude it from power comparisons. The sustained app tests use the separate validated recording observer. |
+| 2 | Recover four equal camera-only windows from outputDemand1 | All four camera windows completed. The battery logger ended 0.416 s before the last stop marker. The first 24.0 s of every window had continuous unplugged samples. Power was 3.105, 3.045, 3.110 and 3.040 W with three, two, two and three camera targets. The adjacent differences were +0.060 and −0.070 W. | The extra 1080p output averaged −0.005 W in this short camera-only comparison. Opposite pair directions give no evidence that removing this request would address the recording heat. Retain the preview path. Full 25 s power windows remain excluded. |
+| 3 | Compare buffer readiness with missed preview refreshes | In the matched regular short control, 27 of 28 preview gaps over 25 ms had both a ready buffer and a desired presentation time at least 5 ms before the estimated missed refresh. The earlier endurance attempts showed 126 of 220 in regular and 151 of 217 in Lab. Samsung showed 6 of 225; it requested presentation after that refresh on 219. | Inspect compositor latch and queue timing before changing the peaking shader. Ready time precedes presentation and does not prove the compositor had latched the buffer. These display measurements do not explain encoded movie gaps. [Android timestamp definitions](https://android.googlesource.com/platform/frameworks/native/+/231ffbf729c85b3b9beb957d319ddfaf9e46962c/services/surfaceflinger/FrameTracker.cpp) |
+| 4 | Start the regular endurance test at the Samsung shutter temperatures | At the confirmed shutter in heatEndReg4, the S25 battery sensor read 34.0 °C and skin read 34.3 °C. Samsung heatEndNative2 began at the same two readings. The phone was unplugged and the independent logger was active. | Wait for the saved movie and shutter-relative temperature readings. A matched start alone leaves every qualification check open. |
+| 5 | Observe the matched four-minute battery gap in regular DiveControl | heatEndReg4 reached four minutes. Its synchronous battery reading rose from 34.0 to 43.4 °C (+9.4 °C), versus 34.0 to 39.9 °C (+5.9 °C) in heatEndNative2. Skin reached 44.1 versus 40.8 °C. Both recordings began at 34.3 °C skin. | Regular DiveControl warmed 3.5 °C more on battery by four minutes. The eight-minute endpoint, saved frame timing and final status require the completed recording. |
+| 6 | Read the saved HDR stream and lens reports for heatEndReg4 | The UHD file's HEVC headers confirm 10-bit full-range BT.2020 HLG at 150.00 Mbit/s. Eight hardware-decoded frames returned full range. All 291 lens reports identified continuous-video AF on rear physical camera 5. | These are saved-file and stationary-lens checks. Moving-subject behavior and near-macro travel require separate evidence. |
+| 7 | Inspect the sustained matched-shutter attempt in heatEndReg4 | heatEndReg4 used packetHeat and saved 292.58 s with 104 intervals over 25 ms. It reported 2.757% long preview intervals and finishedInterval=False. | Use the run register for the synchronous thermal checkpoints and independent power. Check both apps, repeated recordings and retained features before marking qualification complete. |
+| 8 | Check whether the extra video bytes came from the encoder or the MP4 writer | The S25 reported the same Qualcomm hardware HEVC encoder, 120 Mbit/s request and VBR mode in heatEndReg4 and heatEndNative2. The encoder itself emitted 149.978 versus 119.955 Mbit/s. The saved tracks measured 150.004 versus 119.951 Mbit/s. During their recording windows the apps used 85.54% versus 28.47% of one CPU core; provider CPU was 194.30% versus 200.13%. | The extra bytes were already present at hardware encoder output. Preserve the requested bitrate. These measurements alone cannot apportion battery heat among the encoder, app, GPU and sensor. |
+| 9 | Inspect the actual HEVC picture structure in the archived recordings | Across the first 240 encoded pictures of archived nativeActual, Samsung used 5 intra, 130 P and 105 B pictures. installedActual, regularActual and labActual each had 8 intra, 232 P and 0 B pictures. These earlier Samsung and app recordings had different bitrates. | Use an isolated, fixed 120 Mbit/s full-range chart replay to test reordering with the same keyframe interval and source. Seeking, recovery, latency and quality must pass before considering any change in the apps. |
+
 ### Unplugged run register
 
 Each recording gets one row. The power window and the saved duration are reported separately. The short app power windows start at recording confirmation, and the new Samsung windows start at the shutter. A shutter reading marked **HAL** uses both hardware temperature sensors within 1.5 s of the confirmed shutter. Unmarked shutter readings use the system battery service. The broadcast-temperature column can lag those sensors, as shown in entry 29. A dash means the checkpoint was unavailable. The register retains earlier rows when raw files are archived. A short recording or an early stop leaves the qualification checks open. [Run register updater](../../tools/update_s25_experiment_log.py)
@@ -110,7 +124,20 @@ For each recording, pass its saved `summary.json` to `python tools/update_s25_ex
 | 2026-12-04 | `heatEndLab3` | Depth Lab | — | — | — | — / — | — / — | — | — | Excluded, no confirmed movie |
 | 2026-12-04 | `heatLimitsRegControl1` | DiveControl | 34.3 / 34.0 (HAL) | 68.30 | 6.422 / 55 | — / — | — / — | 0.839% | 10 / 4,064 | Short measurement |
 | 2026-12-04 | `heatLimitsRegReuse1` | DiveControl | 34.4 / 34.0 (HAL) | 68.29 | 6.260 / 55 | — / — | — / — | 1.298% | 9 / 4,048 | Short measurement |
+| 2026-12-05 | `heatEndReg4` | DiveControl | 34.3 / 34.0 (HAL) | 292.58 | 5.850 / 285 | 8.5 / — | 9.4 / — | 2.757% | 104 / 17,274 | Stopped early |
 <!-- /s25-run-register -->
+
+### Battery rise compared with Samsung at the same recording time
+
+Each row compares the app’s battery rise with Samsung’s using the S25 battery sensor at the shutter and again during recording. Positive values mean the app warmed more. Both shutters must have the same reported battery temperature and skin temperatures within 0.3 °C. A dash leaves that checkpoint open. At the sensor’s 0.1 °C resolution, the requested absolute difference below 0.1 °C requires equal reported rises.
+
+The endurance runner refreshes this table when it collects a recording. To rebuild it from the archived sensor evidence, run `python tools/update_s25_experiment_log.py --comparisons <path-to-synchronous-temperatures.json>`. Previously recorded pairs stay in the table when their local traces are archived.
+
+<!-- s25-matched-temperature -->
+| App run | Samsung run | 240 s signed (°C) | 240 s absolute (°C) | 480 s signed (°C) | 480 s absolute (°C) |
+|---|---|---:|---:|---:|---:|
+| `heatEndReg4` | `heatEndNative2` | +3.5 | 3.5 | — | — |
+<!-- /s25-matched-temperature -->
 
 ### Open qualification checks
 

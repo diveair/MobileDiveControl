@@ -67,6 +67,60 @@ def update(completed=None):
         update_register(completed)
 
 
+def update_matched_comparisons(results):
+    """Keep shutter-matched sensor comparisons in the ledger when local traces are archived."""
+    start = "<!-- s25-matched-temperature -->"
+    finish = "<!-- /s25-matched-temperature -->"
+    with ledger_lock():
+        original = ledger.read_text(encoding="utf-8")
+        before, section = original.split(start)
+        prior, after = section.split(finish)
+        rows = {}
+        for line in prior.splitlines():
+            cols = [v.strip() for v in line.split("|")]
+            if len(cols) == 8 and cols[1].startswith("`"):
+                rows[(cols[1], cols[2])] = line
+        for pair in results.get("comparisons", ()):
+            if pair.get("matchedStart") is not True:
+                continue
+            app, native = pair["app"], pair["native"]
+            if not all(re.fullmatch(r"[A-Za-z0-9_-]+", run) for run in (app, native)):
+                raise ValueError("Invalid benchmark run name")
+            arms = [results[app], results[native]]
+            if arms[0]["variant"] not in ("regular", "lab") or arms[1]["variant"] != "samsung":
+                raise ValueError("Expected an app and its Samsung reference")
+            checkpoints = [{int(k): v for k, v in r["checkpoints"].items()} for r in arms]
+            zeros = [c.get(0, {}) for c in checkpoints]
+            if any(z.get("source") != "synchronous" for z in zeros):
+                continue
+            if (zeros[0]["halBatteryDeciC"] != zeros[1]["halBatteryDeciC"]
+                    or abs(zeros[0]["skinDeciC"] - zeros[1]["skinDeciC"]) > 3):
+                continue
+            values = []
+            for seconds in (240, 480):
+                points = [c.get(seconds, {}) for c in checkpoints]
+                if (all(p.get("source") == "synchronous" for p in points)
+                        and all(r["savedSeconds"] >= seconds for r in arms)):
+                    rises = [p["halBatteryDeciC"] - z["halBatteryDeciC"] for p, z in zip(points, zeros)]
+                    delta = rises[0] - rises[1]
+                    values += [f"{delta / 10:+.1f}", f"{abs(delta) / 10:.1f}"]
+                else:
+                    values += ["—", "—"]
+            if any(v != "—" for v in values):
+                key = (f"`{app}`", f"`{native}`")
+                if key in rows:
+                    previous = [v.strip() for v in rows[key].split("|")[3:7]]
+                    values = [old if new == "—" else new for old, new in zip(previous, values)]
+                rows[key] = "| " + " | ".join([*key, *values]) + " |"
+        table = ["| App run | Samsung run | 240 s signed (°C) | 240 s absolute (°C) | 480 s signed (°C) | 480 s absolute (°C) |",
+                 "|---|---|---:|---:|---:|---:|", *rows.values()]
+        if not rows:
+            table.append("| Awaiting a matched app checkpoint | — | — | — | — | — |")
+        revised = before + start + "\n" + "\n".join(table) + "\n" + finish + after
+        if revised != original:
+            replace_ledger(revised)
+
+
 def shutter_reading(arm, variant, data, previous):
     fallback = " / ".join((data.get("shutter") or "").split()) or "—"
     if not data.get("clip"):
@@ -175,6 +229,8 @@ def update_register(completed):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--decision"]:
         decision(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--comparisons"]:
+        update_matched_comparisons(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")))
     elif sys.argv[1:]:
         for record in sys.argv[1:]:
             update(Path(record))
