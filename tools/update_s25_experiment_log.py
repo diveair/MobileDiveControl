@@ -20,10 +20,13 @@ def update(completed=None):
     for line in previous.splitlines():
         fields = line.split("|")
         if len(fields) >= 4 and fields[2].strip().startswith("`"):
-            entries[fields[2].strip().strip("`")] = line
+            # Older rows had only the broadcast column. Preserve their measured fields.
+            if len(fields) == 12:
+                fields.insert(8, " — / — ")
+            entries[fields[2].strip().strip("`")] = "|".join(fields)
     lines = [
-        "| Local date | Run | Camera | Skin / battery at shutter (°C) | Saved (s) | Power (W / s) | Battery rise at 240 / 480 s (°C) | Preview gaps >25 ms | Movie gaps >25 ms | Result |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Local date | Run | Camera | Skin / battery at shutter (°C) | Saved (s) | Power (W / s) | Broadcast rise at 240 / 480 s (°C) | Verified battery sensor rise at 240 / 480 s (°C) | Preview gaps >25 ms | Movie gaps >25 ms | Result |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     if completed is None:
         records = sorted((workspace / "tmp/s25-handoff").glob("heat*/summary.json"),
@@ -43,8 +46,11 @@ def update(completed=None):
         window = f"{power['meanW']:.3f} / {power['seconds']:g}" if power else "—"
         if not clip:
             outcome = "Excluded, no confirmed movie"
-        elif variant != "samsung" and data.get("finishedInterval") is not True:
+        elif ((variant != "samsung" and data.get("finishedInterval") is False)
+              or (data.get("requestedSeconds", 0) >= 480 and clip["seconds"] < 480)):
             outcome = "Stopped early"
+        elif variant != "samsung" and data.get("finishedInterval") is None and "recording-result 0" not in data.get("status", ""):
+            outcome = "Completion unverified"
         elif clip["seconds"] < 480:
             outcome = "Short measurement"
         else:
@@ -52,11 +58,17 @@ def update(completed=None):
         duration = f"{clip['seconds']:.2f}" if clip else "—"
         preview = f"{preview_gaps:.3f}%" if preview_gaps is not None else "—"
         saved = f"{gaps:,} / {intervals:,}" if gaps is not None else "—"
-        date = datetime.fromtimestamp(path.stat().st_mtime).date()
+        previous_row = entries.get(path.parent.name)
+        date = (previous_row.split("|")[1].strip() if previous_row
+                else datetime.fromtimestamp(path.stat().st_mtime).date().isoformat())
         camera = {"regular": "DiveControl", "lab": "Depth Lab", "samsung": "Samsung"}[variant]
         checkpoint = data.get("batteryRiseDeciC", {})
         rises = " / ".join(f"{checkpoint[t] / 10:.1f}" if t in checkpoint else "—" for t in ("240", "480"))
-        entries[path.parent.name] = f"| {date} | `{path.parent.name}` | {camera} | {shutter} | {duration} | {window} | {rises} | {preview} | {saved} | {outcome} |"
+        sensor = data.get("verifiedHalRiseDeciC")
+        verified = previous_row.split("|")[8].strip() if previous_row else "— / —"
+        if sensor is not None:
+            verified = " / ".join(f"{sensor[t] / 10:.1f}" if t in sensor else "—" for t in ("240", "480"))
+        entries[path.parent.name] = f"| {date} | `{path.parent.name}` | {camera} | {shutter} | {duration} | {window} | {rises} | {verified} | {preview} | {saved} | {outcome} |"
     lines.extend(entries.values())
     revised = head + begin + "\n" + "\n".join(lines) + "\n" + end + tail
     if original != revised:
