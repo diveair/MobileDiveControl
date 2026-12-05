@@ -188,7 +188,7 @@ def update_register(completed):
         clip = data.get("clip") or {}
         variant = data.get("variant", "samsung")
         windows = data.get("windows", {})
-        power = data.get("power") or windows.get("480") or windows.get("55") or {}
+        power = data.get("power") or windows.get("480") or windows.get("240") or windows.get("55") or {}
         previous_row = entries.get(path.parent.name)
         previous_shutter = previous_row.split("|")[4].strip() if previous_row else None
         shutter = shutter_reading(path.parent, variant, data, previous_shutter)
