@@ -198,6 +198,8 @@ def update_register(completed):
         window = f"{power['meanW']:.3f} / {power['seconds']:g}" if power else "—"
         if not clip:
             outcome = "Excluded, no confirmed movie"
+        elif data.get("stopReason") == "storageReserve":
+            outcome = "Stopped at storage reserve"
         elif ((variant != "samsung" and data.get("finishedInterval") is False)
               or (data.get("requestedSeconds", 0) >= 480 and clip["seconds"] < 480)):
             outcome = "Stopped early"
