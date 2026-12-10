@@ -715,3 +715,20 @@ Owner opened the app; unplugged, untouched, display brightness 0.411, read-only.
 | Everything else (about 950 processes) | about 15 % |
 
 Lab app threads: binder 5 to 6 %, `CameraX-camerax` 3.8 %, `GL-FocusPeak` 3.7 %, main 3 to 3.5 %, `CXCP-Camera-H` 1.7 %, `pool-8-thread` 1.5 %, `RenderThread` 1.1 to 1.6 %, `HeapTaskDaemon` 1.2 %, `CameraX-core_ca` 1.2 %. The camera HAL, cameraserver and the camera kernel workers together take about 135 of the 210 %.
+
+### Does the viewfinder return to its idle baseline after a recording? (lab fix47, 10 December 2026, 17:40 to 17:51) — yes
+
+Lab app as the owner left it after the fifteen-minute watch (same process, not restarted), Pro Video HDR 60 fps UHD, unplugged, brightness 0.411. One take stopped and saved (69 s window), one stopped and deleted through the chooser (53 s window). Whole-phone processor time from `/proc` snapshots around each idle window.
+
+| Window | Power | Preview rate | Camera HAL | Lab app | cameraserver | Codec | GPU busy | Whole phone | Skin start to end |
+|---|---|---|---|---|---|---|---|---|---|
+| Idle before | 2.348 W | 29.998 fps | 109 % | 23.9 % | 19.9 % | 0 | 9.2 % | 209 % | 38.3 to 38.2 °C |
+| Recording 1 | 4.614 W | 59.834 fps | 171 % | 59.0 % | 28.8 % | 15.5 % | 19.0 % | — | 38.9 to 40.6 °C |
+| Idle, 0 to 1 min after save | 2.419 W | 29.998 fps | 110 % | 25.2 % | 20.2 % | 0 | 9.3 % | 213 % | 40.5 to 39.0 °C |
+| Idle, 1 to 2 min | 2.367 W | 29.998 fps | 109 % | 23.4 % | 19.8 % | 0 | 9.2 % | — | 39.1 to 38.7 °C |
+| Idle, 2 to 3 min | 2.482 W (halves 2.391 / 2.570) | 29.998 fps | 108 % | 23.3 % | 19.5 % | 0 | 9.3 % | 211 % | 38.8 to 38.3 °C |
+| Recording 2 | 4.406 W | 59.829 fps | 173 % | 58.7 % | 29.1 % | 15.6 % | 19.2 % | — | 38.7 to 40.6 °C |
+| Idle, 0 to 1 min after delete | 2.393 W | 29.998 fps | 108 % | 23.6 % | 19.8 % | 0 | 9.2 % | — | 40.6 to 39.3 °C |
+| Idle, 1 to 2 min | 2.372 W | 29.999 fps | 109 % | 23.1 % | 19.9 % | 0 | 9.0 % | 205 % | 39.4 to 38.7 °C |
+
+After each take the preview is back at 30 fps in the first window, the encoder stream carries no frames, the codec process is at 0, and every process and every app thread is within one point of its value before (threads after: binder 5.7 to 6.0, `GL-FocusPeak` 3.6, `CameraX-camerax` 3.6, main 2.4 to 3.0; `CameraX-Recorder` and the MediaCodec looper no longer listed). Power after is 0.02 to 0.07 W above the one window before, on a phone 0.5 to 2 °C warmer, and inside the 2.33 to 2.45 W range of the fifteen-minute watch, except the third window after take 1: its second half read 2.570 W with the camera processes unchanged and system_server at 8.2 % against 7.0 %; the cause of that half-minute was not identified. Skin temperature fell from 40.6 °C to within 0.5 °C of its starting value in three minutes (two minutes observed after take 2: 38.7 °C). Thermal status was 1 from the start of this test (skin 38.3 °C). Not tested: takes longer than a minute, pause and resume, the Preview choice, other modes, the regular app.
