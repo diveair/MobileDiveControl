@@ -586,3 +586,22 @@ Lab threads while recording: CameraX Recorder 13.8 %, binder 10.7 to 11.6 %, Cam
 ### Not yet tried
 
 30 fps viewfinder when not recording; YUV instead of RGBA analysis frames; focus-peaking luma read and accuracy change; pressure telemetry stripped from the HUD state; per-frame capture-result reads on demand.
+
+### fix44: 30 fps viewfinder until a take starts (9 December 2026)
+
+In Video and Pro Video set to 60 fps with the app's own auto exposure running, `SENSOR_FRAME_DURATION` is 33,333,333 ns while no take is active and 16,666,666 ns from record start to stop. The shutter limit stays that of the recording rate. Manual ISO or shutter and camera-AE graphs still idle at 60 fps.
+
+| Run (viewfinder, 90 s) | Power | Camera HAL | App CPU | GPU busy | Display brightness | Skin start to end |
+|---|---|---|---|---|---|---|
+| Lab fix43 (earlier, two windows) | 3.253, 3.241 W | 170 % | 40.7 % | 7.3 % | 0.407 | 37.1 to 38.0 °C |
+| Lab fix44, first | 2.272 W | 109 % | 27.6 % | 3.2 % | 0.248 | 35.2 to 35.9 °C |
+| Samsung Camera | 3.278 W | 180 % | 39.2 % | 15.8 % | 0.248 | 37.9 to 39.1 °C |
+| Lab fix44, second | 2.471 W | 107 % | 27.8 % | 3.3 % | 0.248 | 38.7 to 38.6 °C |
+
+Samsung drew 3.297 W at brightness 0.407 and 3.278 W at 0.248, so the brightness change between sessions moved the total by about 0.02 W. The fix44 viewfinder is 0.8 to 1.0 W below both Samsung Camera and fix43. Preview delivered 29.998 fps. The sensor mode stayed index 11.
+
+Recording on fix44, one 45 s window: 4.462 W, 59.77 fps, 11 frames missing. Saved take: 4,450 frames in 74.4 s, 14 double intervals, the first at frame 261, so the opening frames are at 60 fps. A fix43 take of the same length had 10 double intervals.
+
+Not measured: shutter-press to first-frame latency on fix44 against fix43; exposure continuity across record start; manual-exposure graphs.
+
+Recording comparison caveat found afterwards: the lab takes recorded audio (`audio=true`) while Samsung's microphone was off, and Samsung's recorder may run outside its app process, so the 0.39 W recording gap is not yet a like-for-like figure.

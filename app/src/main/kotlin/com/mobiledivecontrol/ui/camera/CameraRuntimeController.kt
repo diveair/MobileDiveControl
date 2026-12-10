@@ -801,7 +801,7 @@ class CameraRuntimeController(
     @Volatile private var completedRecordingDurationMs = 0L
     @Volatile private var currentRecordingSegmentDurationMs = 0L
     private var recordingSegmentFinalizingForReview = false
-    private var recordingSessionActive = false
+    @Volatile private var recordingSessionActive = false
     /** Video bitrate (bit/s) chosen when the session began, null for Auto; read only while [recordingSessionActive]. */
     private var sessionRequestedVideoBitrateBps: Long? = null
     private var recordingSegmentStartGeneration = 0
@@ -5409,6 +5409,7 @@ class CameraRuntimeController(
         // The encoder target is fixed for the whole take; the reducer also refuses changes meanwhile.
         sessionRequestedVideoBitrateBps = requestedVideoBitrateBps(latestState)
         recordingSessionActive = true
+        refreshCinematicFramePeriod()
         RecordingRecovery.recordingActive = true
         recordingClockSession = ++RecordingClock.session
         RecordingClock.reviewPlaybackSpeed.value = 1f
@@ -6608,6 +6609,7 @@ class CameraRuntimeController(
         if (!recordingSessionActive) {
             sessionRequestedVideoBitrateBps = requestedVideoBitrateBps(latestState)
             recordingSessionActive = true
+            refreshCinematicFramePeriod()
             RecordingRecovery.recordingActive = true
         }
         startRecordingSegment()
@@ -6709,6 +6711,7 @@ class CameraRuntimeController(
         val saveLocation = latestState.recordingSaveLocation
         val metadataSnapshot = recordingMetadataSnapshot
         recordingSessionActive = false
+        refreshCinematicFramePeriod()
         sessionRequestedVideoBitrateBps = null
         if (cameraCooling.value) onCameraThermalChanged()
         pendingRecordingAction = null
@@ -8026,8 +8029,15 @@ class CameraRuntimeController(
      * recording (measured 59.4 fps). Truncated like the HAL's own durations (16666666, 33333333).
      */
     private fun cinematicFramePeriodNs(state: CameraState): Long? {
-        if (!CINEMATIC_FRAME_PIN) return null
         val fps = CameraCatalog.captureFrameRateFps(currentValue(state, ".frame_rate")) ?: return null
+        // Owner decision 9 Dec 2026: a 60 fps video mode shows its viewfinder at 30 fps until a take
+        // starts. Only the frame length changes; the shutter limit stays that of the recording rate,
+        // so exposure does not step at record start. The explicit 60 fps value replaces the idle one
+        // in CameraX's merged bundle.
+        if (fps == 60 && (state.activeMode == CameraModeId.Video || state.activeMode == CameraModeId.ProVideo)) {
+            return if (recordingSessionActive) 16_666_666L else 33_333_333L
+        }
+        if (!CINEMATIC_FRAME_PIN) return null
         return if (fps > 0) 1_000_000_000L / fps else null
     }
 
@@ -8092,6 +8102,12 @@ class CameraRuntimeController(
      * Writes ONLY the sensor exposure: merged into CameraX's bundle (no full rebuild), or through
      * the direct session when manual focus owns the pipe.
      */
+    /** Re-sends the current exposure so the frame length follows a take starting or ending. */
+    private fun refreshCinematicFramePeriod() {
+        val out = cinematicExposureOutput ?: return
+        cameraRequestHandler.post { applyCinematicExposureFast(out) }
+    }
+
     private fun applyCinematicExposureFast(out: CinematicExposureController.Output) {
         val boundCamera = camera ?: return
         if (!cinematicExposureActive || cinematicExposureOutput != out || !cinematicExposureWanted(latestState)) return
