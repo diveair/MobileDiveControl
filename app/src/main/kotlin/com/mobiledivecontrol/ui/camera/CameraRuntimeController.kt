@@ -592,6 +592,17 @@ class CameraRuntimeController(
         /** With autofocus off the camera must keep naming a focus target; this long without one ends the eased follow. */
         private const val AF_FOLLOW_TARGET_TIMEOUT_MS = 600L
         private const val AF_FOLLOW_ENABLED = false
+        /**
+         * `com.ss.stats.pdlib.SS_PDAF_OSD_DATA[0]`, measured on the S25 main lens 9 Dec 2026 with
+         * autofocus off: signed, zero at the sharpest lens position, about 55 lens codes per unit
+         * near focus and 43 far from it. A smaller figure under-corrects, so the lens approaches
+         * the plane from one side instead of crossing it.
+         */
+        private const val PD_CODES_PER_UNIT = 45.0
+        /** Share of each new plane estimate taken into the running one (the raw error is noisy). */
+        private const val PD_TARGET_BLEND = 0.2
+        /** Inside this many lens codes of the estimated plane the lens stays where it is. */
+        private const val PD_HOLD_CODES = 30.0
         private const val AF_FOLLOW_TARGET_TIMEOUT_RESULTS = 30
 
         /** Held-plane monitoring is cheap but still bounded; gesture inference owns the stream. */
@@ -1542,6 +1553,17 @@ class CameraRuntimeController(
             }
             if (afFollowActive && android.os.Looper.myLooper() === cameraRequestHandler.looper) {
                 observeAutofocusFollow(result)
+            } else if (AF_FOLLOW_ENABLED && !afFollowActive &&
+                result.get(CaptureResult.CONTROL_AF_STATE) == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
+                android.os.Looper.myLooper() === cameraRequestHandler.looper
+            ) {
+                // The camera's autofocus has settled: take the lens over from that plane. Checked
+                // twice a second at most, so an ineligible state costs nothing per frame.
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs >= afFollowNextStartCheckMs) {
+                    afFollowNextStartCheckMs = nowMs + 500L
+                    if (afFollowEligible(latestState)) startAutofocusFollow("camera settled")
+                }
             }
             // AWB truth is latched ONLY while white balance is genuinely auto. While a manual
             // kelvin or the underwater filter drives the request, these results echo our own
@@ -3318,6 +3340,18 @@ class CameraRuntimeController(
     /** The zoom an eased zoom step has reached while the eased follow owns the request. */
     @Volatile private var nativeZoomOverride: Float? = null
 
+    /** Phase-detection focus error; unlike `dofSingleData` it keeps updating with autofocus off. */
+    private val vendorPhaseErrorKey: CaptureResult.Key<FloatArray>? by lazy {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) null else try {
+            CaptureResult.Key("com.ss.stats.pdlib.SS_PDAF_OSD_DATA", FloatArray::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
+    private var afFollowNextStartCheckMs = 0L
+    /** Running estimate of the subject plane in lens codes while the eased follow runs. */
+    private var afFollowPlaneCode = Double.NaN
+
     /** `samsung.android.control.dofSingleData`: element 1 is the lens position phase detection asks for. */
     private val vendorFocusTargetKey: CaptureResult.Key<IntArray>? by lazy {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) null else try {
@@ -3542,12 +3576,10 @@ class CameraRuntimeController(
         state.activeMode.captureType == CameraCaptureType.Video && !usesPreparedRecorder(state)
 
     private fun afFollowEligible(state: CameraState): Boolean {
-        // Off. Measured on the S25, 9 Dec 2026: once autofocus is off the camera stops updating its
-        // focus target (one value for 17 s while the scene changed), so the lens parked on stale planes.
         if (!AF_FOLLOW_ENABLED) return false
         if (!afFollowAllowed(state) || preparedRecorder.ownsCamera || manualFocusRequestFor(state) != null) return false
         if (cam2Session == null || cam2Surfaces.isEmpty() || camera == null) return false
-        if (vendorFocusTargetKey == null || lastObservedVendorLensPos == null) return false
+        if (vendorPhaseErrorKey == null || lastObservedVendorLensPos == null) return false
         val capability = selectedFocusCapability(state) ?: return false
         if (!capability.supportsManualFocus || capability in afFollowUnavailable) return false
         val calibration = lensCalibration(capability)
@@ -3580,6 +3612,7 @@ class CameraRuntimeController(
         afFollowResultsWithoutTarget = 0
         afFollowLastStepNs = 0L
         afFollowSpeedState = null
+        afFollowPlaneCode = Double.NaN
         afFollowActive = true
         nativeFocusActive = true
         if (!submitNativeRepeatingRequest(state, boundCamera)) {
@@ -3623,10 +3656,19 @@ class CameraRuntimeController(
             return
         }
         val nowMs = SystemClock.elapsedRealtime()
-        val data = vendorFocusTargetKey?.let { key -> runCatching { result.get(key) }.getOrNull() }
+        // The camera's focus target (`dofSingleData`) freezes once autofocus is off (one value for
+        // 17 s, 9 Dec 2026); the phase-detection error does not. Lens code minus the scaled error
+        // estimates the subject plane wherever the lens is, so that estimate is what gets smoothed.
+        val phaseError = vendorPhaseErrorKey?.let { key -> runCatching { result.get(key) }.getOrNull() }?.getOrNull(0)
+        val lensCode = lastObservedVendorLensPos
         var measured = Double.NaN
-        if (data != null && data.size > 2 && data[2] > 0 && capability.vendorFocusLensRange?.contains(data[1]) != false) {
-            measured = (data[1] - fit.second) / fit.first
+        if (phaseError != null && phaseError.isFinite() && lensCode != null) {
+            val plane = lensCode - PD_CODES_PER_UNIT * phaseError
+            afFollowPlaneCode = if (afFollowPlaneCode.isNaN()) plane
+                else afFollowPlaneCode + PD_TARGET_BLEND * (plane - afFollowPlaneCode)
+            val targetCode = if (kotlin.math.abs(afFollowPlaneCode - lensCode) < PD_HOLD_CODES) lensCode.toDouble()
+                else afFollowPlaneCode
+            measured = ((targetCode - fit.second) / fit.first).coerceIn(0.0, travel.near.toDouble())
             afFollowLastTargetAtMs = nowMs
             afFollowResultsWithoutTarget = 0
         } else if (++afFollowResultsWithoutTarget >= AF_FOLLOW_TARGET_TIMEOUT_RESULTS &&

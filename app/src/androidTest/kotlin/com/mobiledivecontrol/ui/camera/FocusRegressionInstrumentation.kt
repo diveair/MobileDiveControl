@@ -33,6 +33,10 @@ class FocusRegressionInstrumentation : Instrumentation() {
                 report.put("cameras", DeviceCapabilityProbe.run(targetContext)).put("passed", true)
                 return
             }
+            if (args.getString("probeFocusTarget") == "true") {
+                report.put("probe", FocusTargetProbe.run(targetContext, args.getString("sweep") == "true")).put("passed", true)
+                return
+            }
             if (args.getString("probeInfinity") == "true") {
                 report.put("probe", InfinityFocusProbe.run(targetContext, args.getString("physical") ?: "5"))
                 report.put("passed", true)
