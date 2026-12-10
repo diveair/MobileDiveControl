@@ -5,20 +5,21 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
- * "Auto" EV for video: smooth, cinematic auto exposure.
+ * "Auto" EV for video: the app's own auto exposure.
  *
- * Phone AE re-converges in a few frames, so every cloud, torch sweep or fin kick pumps the
- * brightness of a recording. This controller takes exposure away from AE and drives ISO and
- * shutter itself, from the analysis stream's luminance, with three properties a camera operator
- * would give a manual exposure pull:
+ * This controller takes exposure away from AE and drives ISO and shutter itself, from the
+ * analysis stream's luminance:
  *
- * 1. **Dead band with hysteresis.** Small metering noise (|error| < [START_EV]) never moves
- *    exposure; once moving it settles to within [STOP_EV], so there is no hunting.
- * 2. **Critically damped motion.** Exposure (in log2 space, i.e. stops) follows a critically
- *    damped spring toward the target: x'' = w^2 (target - x) - 2 w x'. It eases in and out with
- *    no overshoot, the look of a hand pull. The velocity is also slew-limited ([MAX_SLEW_EV_PER_S]).
+ * 1. **Dead band with hysteresis.** Small metering noise (less than [START_EV] from the target)
+ *    never moves exposure; once moving it settles to within [STOP_EV], so there is no hunting.
+ * 2. **Paced like the phone's own AE.** Each metered frame says what exposure the scene needs:
+ *    the exposure that frame was taken with plus its metering error. Exposure closes on that at
+ *    up to [MAX_SLEW_EV_PER_S], eases in over [TAU_S], and changes speed gradually ([SPEED_TAU_S]). Samsung Camera on the S25 measured
+ *    about 3 stops a second with a 0.25 s tail (9 Dec 2026). Because the target comes from the
+ *    frame's own exposure, changes still in flight through the camera do not cause overshoot.
  * 3. **Shutter-angle priority.** The exposure product E = ISO * t is split with the shutter held
  *    at a 180 degree angle (t = 1 / (2 fps)) for natural motion blur. ISO moves first, inside
  *    [Limits]. Only when ISO hits a bound does the shutter leave 180 degrees: shorter in bright
@@ -35,7 +36,7 @@ internal class CinematicExposureController {
         val isoMax: Int,
         val exposureMinNs: Long,
         val exposureMaxNs: Long,
-        /** Recording frame period; the shutter can never exceed it (no frame-rate sag). */
+        /** The longest shutter one frame holds; the shutter can never exceed it (no frame-rate sag). */
         val framePeriodNs: Long,
     )
 
@@ -73,35 +74,46 @@ internal class CinematicExposureController {
      * differs from the last emitted one by at least [EMIT_THRESHOLD_EV] (so the camera request
      * rate stays low), or null.
      */
-    fun onFrame(meter: Meter, timestampNs: Long, limits: Limits, fps: Int): Output? {
+    fun onFrame(
+        meter: Meter,
+        timestampNs: Long,
+        limits: Limits,
+        fps: Int,
+        /** log2(ISO * seconds) the metered frame was taken with, from its capture result; NaN if unknown. */
+        frameLogExposure: Double = Double.NaN,
+    ): Output? {
         if (!isSeeded || meter.meanLinearLuma <= 0.0) return null
         val dt = if (lastTimestampNs == 0L) 1.0 / 30.0
             else ((timestampNs - lastTimestampNs) / 1e9).coerceIn(1e-3, 0.1)
         lastTimestampNs = timestampNs
 
-        // Highlight protection: when more than 2% of the frame is clipped, aim lower (max -1 EV)
-        // so speculars and the surface stay legible underwater.
+        // Highlight protection: when more than 2% of the frame is clipped, aim a little lower
+        // (at most [MAX_CLIP_PENALTY_EV]) so speculars and the surface stay legible underwater.
         val clipExcess = (meter.clippedFraction - CLIP_ALLOWANCE).coerceAtLeast(0.0)
-        val targetLuma = MID_GREY * 2.0.pow(-(clipExcess * CLIP_PENALTY_EV_PER_UNIT).coerceAtMost(1.0))
+        val targetLuma = MID_GREY * 2.0.pow(-(clipExcess * CLIP_PENALTY_EV_PER_UNIT).coerceAtMost(MAX_CLIP_PENALTY_EV))
         val error = log2(targetLuma / meter.meanLinearLuma)
+        // What this scene needs, measured from the exposure the frame really had.
+        val distance = (if (frameLogExposure.isNaN()) logExposure else frameLogExposure) + error - logExposure
 
-        if (!moving && abs(error) > START_EV) moving = true
-        if (moving && abs(error) < STOP_EV && abs(velocity) < STOP_VELOCITY) moving = false
-
-        if (moving) {
-            val target = logExposure + error
-            val accel = OMEGA * OMEGA * (target - logExposure) - 2.0 * OMEGA * velocity
-            velocity = (velocity + accel * dt).coerceIn(-MAX_SLEW_EV_PER_S, MAX_SLEW_EV_PER_S)
-        } else {
-            velocity *= exp(-dt * OMEGA * 2.0) // coast to rest, never an abrupt stop
-        }
+        if (!moving && abs(distance) > START_EV) moving = true
+        if (moving && abs(distance) < STOP_EV) moving = false
+        // The speed itself eases toward the wanted speed, so exposure neither lunges when it
+        // starts nor stops dead: a pan across changing light reads as one continuous pull.
+        // TAU_S is more than four times SPEED_TAU_S, which keeps the pair free of overshoot.
+        val wanted = if (moving) (distance / TAU_S).coerceIn(-MAX_SLEW_EV_PER_S, MAX_SLEW_EV_PER_S) else 0.0
+        velocity += (wanted - velocity) * (1.0 - exp(-dt / SPEED_TAU_S))
         logExposure += velocity * dt
 
+        // Hold the state inside what the sensor can do, so it never winds up. The whole-number ISO
+        // is not fed back: its rounding would move the state on frames that changed nothing.
+        val longestNs = minOf(limits.exposureMaxNs, limits.framePeriodNs)
+        logExposure = logExposure.coerceIn(
+            log2(limits.isoMin * (limits.exposureMinNs / 1e9)),
+            log2(limits.isoMax * (longestNs / 1e9)).coerceAtLeast(log2(limits.isoMin * (limits.exposureMinNs / 1e9))),
+        )
         val out = split(logExposure, limits, fps)
-        // Feed the clamp back so the state never winds up beyond what the sensor can do.
-        logExposure = log2(out.iso * (out.exposureNs / 1e9))
         if (!lastEmittedLog.isNaN() &&
-            (abs(logExposure - lastEmittedLog) < EMIT_THRESHOLD_EV || timestampNs - lastEmitNs < MIN_EMIT_INTERVAL_NS)
+            (abs(logExposure - lastEmittedLog) < EMIT_THRESHOLD_EV || timestampNs - lastEmitNs < (if (abs(velocity) > FAST_SLEW_EV_PER_S) FAST_EMIT_INTERVAL_NS else MIN_EMIT_INTERVAL_NS))
         ) return null
         lastEmittedLog = logExposure
         lastEmitNs = timestampNs
@@ -154,20 +166,41 @@ internal class CinematicExposureController {
 
     companion object {
         const val MID_GREY = 0.18
-        const val START_EV = 0.33
-        const val STOP_EV = 0.08
-        const val STOP_VELOCITY = 0.05
-        const val MAX_SLEW_EV_PER_S = 0.9
-        /** Natural frequency of the exposure spring: ~1.6 s settle for a 1-stop change. */
-        const val OMEGA = 2.6
+        const val START_EV = 0.08
+        const val STOP_EV = 0.02
+        /** The owner's figure (9 Dec 2026). Samsung Camera's own AE on the S25 peaks near 3 stops a second. */
+        const val MAX_SLEW_EV_PER_S = 18.0
+
+        /**
+         * Above this speed every frame is written instead of every other one, so a fast change
+         * still moves in steps of about a tenth of a stop. Measured need, 9 Dec 2026: swinging
+         * between a dim near subject and daylight is seven stops, and at 3 EV/s the picture spent
+         * over two seconds too dark or too bright on every swing.
+         */
+        const val FAST_SLEW_EV_PER_S = 3.0
+        const val FAST_EMIT_INTERVAL_NS = 12_000_000L
+        /** Approach time constant: a 1-stop change is within 0.1 stop after about 0.6 s. */
+        const val TAU_S = 0.22
+        /** How quickly the speed itself changes: no visible start or stop. */
+        const val SPEED_TAU_S = 0.05
         const val EMIT_THRESHOLD_EV = 1.0 / 48.0
-        /** At most ~15 sensor updates per second: smooth to the eye, cheap for the HAL. */
-        const val MIN_EMIT_INTERVAL_NS = 66_000_000L
+        /** At most ~30 sensor updates per second, and only while exposure moves: steps of 0.1 stop or less. */
+        const val MIN_EMIT_INTERVAL_NS = 33_000_000L
         const val CLIP_ALLOWANCE = 0.02
         const val CLIP_PENALTY_EV_PER_UNIT = 8.0
+        const val MAX_CLIP_PENALTY_EV = 1.0 / 3.0
 
         private val LN2 = ln(2.0)
         fun log2(x: Double): Double = ln(x) / LN2
+
+        /**
+         * The longest shutter a frame of [framePeriodNs] holds with the sensor's readout gap left
+         * free. A shutter that fills the frame makes the sensor lengthen the frame instead: on the
+         * S25 at FHD 60 a 16.65 ms exposure came back as a 16.82 ms frame (59.4 fps) where 13.0 ms
+         * came back as 16.67 ms. The gap measured there is 0.17 ms; one part in 32 of the frame
+         * leaves 0.52 ms at 60 fps and more at every slower rate.
+         */
+        fun longestShutterNs(framePeriodNs: Long): Long = framePeriodNs - (framePeriodNs shr 5)
 
         /** Splits log2(ISO*s) into ISO + shutter with 180 degree shutter priority. Pure. */
         fun split(logExposure: Double, limits: Limits, fps: Int): Output {
@@ -184,8 +217,12 @@ internal class CinematicExposureController {
                 iso = limits.isoMin.toDouble()
                 shutterS = (e / iso).coerceIn(minShutterS, maxShutterS)
             }
+            // ISO is a whole number: at ISO 25 one step is 4 % of brightness. The shutter takes up
+            // the remainder (at most 2 % away from its angle), so brightness moves without steps.
+            val wholeIso = iso.roundToInt().coerceIn(limits.isoMin, limits.isoMax)
+            shutterS = (e / wholeIso).coerceIn(minShutterS, maxShutterS)
             return Output(
-                iso = iso.toInt().coerceIn(limits.isoMin, limits.isoMax),
+                iso = wholeIso,
                 exposureNs = (shutterS * 1e9).toLong().coerceIn(limits.exposureMinNs, minOf(limits.exposureMaxNs, limits.framePeriodNs)),
             )
         }
@@ -193,6 +230,7 @@ internal class CinematicExposureController {
         // ── Metering ────────────────────────────────────────────────────────────────────────
         private const val GRID_W = 32
         private const val GRID_H = 24
+        private const val CENTRE_SIGMA = 0.21
 
         /** sRGB 8-bit code -> linear light, computed once. */
         private val SRGB_TO_LINEAR = FloatArray(256) { code ->
@@ -204,14 +242,19 @@ internal class CinematicExposureController {
         private val GREEN_LINEAR = FloatArray(256) { 0.7152f * SRGB_TO_LINEAR[it] }
         private val BLUE_LINEAR = FloatArray(256) { 0.0722f * SRGB_TO_LINEAR[it] }
 
-        /** Gaussian centre weighting (sigma = 0.35 of the half-diagonal), normalised. */
+        /**
+         * Gaussian centre weighting, normalised. The spread was 0.25 of the frame until 9 Dec 2026;
+         * a bright surround then still pulled a centred subject dark, so it is now [CENTRE_SIGMA]:
+         * the middle third of the picture carries 32 % of the reading (0.17 was tried the same day and
+         * shifted brightness too much when something crossed the centre).
+         */
         private val WEIGHTS: FloatArray = run {
             val w = FloatArray(GRID_W * GRID_H)
             var sum = 0.0
             for (y in 0 until GRID_H) for (x in 0 until GRID_W) {
                 val dx = (x + 0.5) / GRID_W - 0.5
                 val dy = (y + 0.5) / GRID_H - 0.5
-                val v = exp(-(dx * dx + dy * dy) / (2 * 0.35 * 0.35 * 0.5))
+                val v = exp(-(dx * dx + dy * dy) / (2 * CENTRE_SIGMA * CENTRE_SIGMA))
                 w[y * GRID_W + x] = v.toFloat()
                 sum += v
             }

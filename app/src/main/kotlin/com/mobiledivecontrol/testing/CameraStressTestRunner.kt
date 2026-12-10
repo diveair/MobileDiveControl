@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.testing
 
+import com.mobiledivecontrol.DiveLog
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -203,7 +204,7 @@ class CameraStressTestRunner(
             }
         }
 
-        Log.i(TAG, "CAMERA_STRESS_START run=$runId report=${reportDir.absolutePath}")
+        DiveLog.i(TAG, "CAMERA_STRESS_START run=$runId report=${reportDir.absolutePath}")
         CameraStressVisualStatus.publish(
             CameraStressVisualSnapshot(runId, 0, "Starting", "Camera stress test", "Waiting for preview"),
         )
@@ -253,7 +254,7 @@ class CameraStressTestRunner(
                     },
                 ),
             )
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "CAMERA_STRESS_COMPLETE run=$runId status=$completion " +
                     "previewTimeouts=$previewTimeouts failures=${failures.size} " +
@@ -271,7 +272,7 @@ class CameraStressTestRunner(
             return
         }
 
-        Log.i(TAG, "CAMERA_STRESS_MODE ${mode.name}")
+        DiveLog.i(TAG, "CAMERA_STRESS_MODE ${mode.name}")
         CameraStressVisualStatus.publish(
             CameraStressVisualSnapshot(runId, sequence + 1, mode.label, "Mode", mode.label),
         )
@@ -613,7 +614,7 @@ class CameraStressTestRunner(
     }
 
     private suspend fun restoreOriginalSelections() {
-        Log.i(TAG, "CAMERA_STRESS_RESTORE_START")
+        DiveLog.i(TAG, "CAMERA_STRESS_RESTORE_START")
         val before = CameraPipelineTelemetry.snapshot()
         viewModel.restoreCameraStressSnapshot(originalState, originalAppMode)
         val stateReady = withTimeoutOrNull(config.rebindTimeoutMs) {
@@ -634,7 +635,7 @@ class CameraStressTestRunner(
             return
         }
         recordPreviewLatency(previewMs, "atomic stress snapshot restore")
-        Log.i(TAG, "CAMERA_STRESS_RESTORE_COMPLETE")
+        DiveLog.i(TAG, "CAMERA_STRESS_RESTORE_COMPLETE")
     }
 
     private suspend fun awaitDisplayedFrame(
@@ -707,11 +708,11 @@ class CameraStressTestRunner(
         if (!foregroundPauseActive) {
             foregroundPauseActive = true
             foregroundInterruptions++
-            Log.i(TAG, "CAMERA_STRESS_PAUSED activity not foreground")
+            DiveLog.i(TAG, "CAMERA_STRESS_PAUSED activity not foreground")
         }
         while (!isActivityForeground()) delay(50L)
         foregroundPauseActive = false
-        Log.i(TAG, "CAMERA_STRESS_RESUMED activity foreground")
+        DiveLog.i(TAG, "CAMERA_STRESS_RESUMED activity foreground")
     }
 
     private suspend fun writeSkipped(mode: CameraModeId, spec: CameraSettingSpec, reason: String) {

@@ -10,7 +10,17 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Upload only subject coverage. Both the foreground and the background move at the preview frame rate. */
 internal class PortraitPhotoPreview : SurfaceFrameShader {
-    data class Frame(val layer: Bitmap, val sensorToAnalysis: Matrix, val width: Int, val height: Int, val time: Long)
+    /** [release] takes the layer back once it is uploaded or dropped; the default frees it. */
+    data class Frame(
+        val layer: Bitmap,
+        val sensorToAnalysis: Matrix,
+        val width: Int,
+        val height: Int,
+        val time: Long,
+        val release: (Bitmap) -> Unit = Bitmap::recycle,
+    ) {
+        fun dispose() = release(layer)
+    }
     @Volatile var look = PortraitPhotoLook("Blur",
         com.mobiledivecontrol.core.CameraCatalog.defaultSettingValues.getValue("portrait.effect_strength").toInt())
     private var outputToSensor: Matrix? = null
@@ -80,10 +90,10 @@ internal class PortraitPhotoPreview : SurfaceFrameShader {
         outputHeight = output.size.height
         backgroundBlur.prepare(outputWidth, outputHeight)
         shown = null
-        pending.getAndSet(null)?.layer?.recycle()
+        pending.getAndSet(null)?.dispose()
     }
 
-    fun publish(frame: Frame) { pending.getAndSet(frame)?.layer?.recycle() }
+    fun publish(frame: Frame) { pending.getAndSet(frame)?.dispose() }
 
     override fun onProgram(program: Int) {
         layerUniform = GLES20.glGetUniformLocation(program, "uLayer")
@@ -135,7 +145,7 @@ internal class PortraitPhotoPreview : SurfaceFrameShader {
                     }
                     shown = fresh
                 }
-            } finally { layer.recycle() }
+            } finally { fresh.dispose() }
         }
         frameLook = look
         val now = SystemClock.uptimeMillis()
@@ -171,7 +181,7 @@ internal class PortraitPhotoPreview : SurfaceFrameShader {
     }
 
     override fun release() {
-        pending.getAndSet(null)?.layer?.recycle()
+        pending.getAndSet(null)?.dispose()
         GLES20.glDeleteTextures(1, intArrayOf(texture), 0)
         backgroundBlur.release()
         texture = 0

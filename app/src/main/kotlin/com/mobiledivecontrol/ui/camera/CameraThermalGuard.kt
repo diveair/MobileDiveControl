@@ -17,21 +17,33 @@ internal fun skipWarmPreviewFrame(reduced: Boolean, previousNs: Long, nowNs: Lon
     previousNs > 0 && nowNs >= previousNs &&
         (nowNs == previousNs || (reduced && nowNs - previousNs < 30_000_000L))
 
+/**
+ * Camera load requested from the platform thermal status.
+ *
+ * Normal up to and including MODERATE: the phone is warm, but the platform has not
+ * started throttling and the stock camera keeps shooting here too. Reduced from SEVERE,
+ * the status at which the platform itself throttles, or when the 10 s forecast says
+ * SEVERE is imminent: the viewfinder is presented at half rate, capture is untouched.
+ * Cooling only from CRITICAL: the platform reports its own mitigation is exhausted and
+ * the skin or battery needs protection, so recording stops and the camera is released.
+ * A forecast alone never stops the camera.
+ *
+ * Load falls back to the requested level only after that lower demand has held for 30 s.
+ */
 internal class CameraThermalPolicy {
     var load = CameraThermalLoad.Normal
         private set
     private var recoveredSince: Long? = null
 
     fun update(status: Int, forecast: Float, now: Long): CameraThermalLoad {
+        // An unsupported forecast is NaN, so every comparison against it is false.
         val requested = when {
-            status >= PowerManager.THERMAL_STATUS_SEVERE || forecast >= 1f -> CameraThermalLoad.Cooling
-            status >= PowerManager.THERMAL_STATUS_LIGHT || forecast >= 0.85f -> CameraThermalLoad.Reduced
+            status >= PowerManager.THERMAL_STATUS_CRITICAL -> CameraThermalLoad.Cooling
+            status >= PowerManager.THERMAL_STATUS_SEVERE || forecast >= 1f -> CameraThermalLoad.Reduced
             else -> CameraThermalLoad.Normal
         }
-        // Resume below moderate, after a stable interval. An unsupported forecast is NaN.
-        if (requested >= load || (load == CameraThermalLoad.Cooling &&
-                (status >= PowerManager.THERMAL_STATUS_MODERATE || forecast >= 0.95f))) {
-            if (requested > load) load = requested
+        if (requested >= load) {
+            load = requested
             recoveredSince = null
         } else {
             val since = recoveredSince ?: now.also { recoveredSince = it }
@@ -87,10 +99,12 @@ internal class CameraThermalGuard(private val context: Context, private val main
         return { power.removeThermalStatusListener(listener) }
     }
 
+    /** Pre-29 phones report no thermal status: map the battery temperature to the same levels. */
     private fun legacyBatteryStatus(): Int {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val tenthsC = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
         return when {
+            tenthsC >= 450 -> PowerManager.THERMAL_STATUS_CRITICAL
             tenthsC >= 420 -> PowerManager.THERMAL_STATUS_SEVERE
             tenthsC >= 405 -> PowerManager.THERMAL_STATUS_MODERATE
             tenthsC >= 390 -> PowerManager.THERMAL_STATUS_LIGHT

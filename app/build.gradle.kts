@@ -29,16 +29,29 @@ android {
     }
 
     buildTypes {
+        // ENGINEERING gates the lab-only hooks (capture trace, stress runner, launch extras) that
+        // used to key off the debuggable flag, so a lab build can drop debuggability without
+        // losing them. Release keeps it a compile-time false.
+        debug {
+            buildConfigField("boolean", "ENGINEERING", "true")
+        }
         if (file("src/depthLab").isDirectory && providers.gradleProperty("includeDepthLab").orNull != "false") {
             create("depthLab") {
                 initWith(getByName("debug"))
                 applicationIdSuffix = ".depthlab"
                 versionNameSuffix = "-depth-lab"
                 matchingFallbacks += "debug"
+                // The lab build is the performance reference. ART refuses optimised code to a
+                // debuggable process (+32 points of one core measured on identical code during
+                // UHD60 recording), so it is non-debuggable but still profileable from the shell.
+                isDebuggable = false
+                isProfileable = true
+                buildConfigField("boolean", "ENGINEERING", "true")
             }
         }
         release {
             isMinifyEnabled = false
+            buildConfigField("boolean", "ENGINEERING", "false")
         }
     }
 }

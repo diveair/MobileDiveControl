@@ -89,6 +89,21 @@ class AirGasWarningTest {
         assertEquals(9.0, difference, 1e-9) // 3 minutes x 1.5 ATA x 2 BAR per surface minute.
     }
 
+    @Test fun timeAddedToTheStopIsBudgetedAndCreditedInFull() {
+        val base = dive.copy(depthMeters = 5.0,
+            active = dive.active!!.copy(stopStarted = true, phase = DiveStopPhase.Holding))
+        val short = base.copy(active = base.active!!.copy(stopShallowMs = 1))
+        val long = base.copy(active = base.active!!.copy(stopShallowMs = 60_000))
+        fun budget(profile: DiveProfileState) = AirAlertEngine.estimate(air(), profile, 300_000)!!.ascentAndStopBar!!
+        assertEquals(3.0, budget(short) - budget(base), 1e-9) // 1 more minute x 1.5 ATA x 2 BAR per surface minute.
+        assertEquals(4.5, budget(long) - budget(base), 1e-9) // 1.5 more minutes.
+        val done = long.copy(active = long.active!!.copy(stopElapsedMs = 270_000, phase = DiveStopPhase.Complete))
+        assertEquals(13.5, AirGasWarnings.projectedSurfaceBar(air(), done, 300_000)!! -
+            AirGasWarnings.projectedSurfaceBar(air(), long, 300_000)!!, 1e-9) // All 4.5 minutes credited once held.
+        assertEquals(AirGasWarnings.projectedSurfaceBar(air(), done.copy(active = done.active!!.copy(stopElapsedMs = Long.MAX_VALUE)), 300_000)!!,
+            AirGasWarnings.projectedSurfaceBar(air(), done, 300_000)!!, 1e-9) // Credit never exceeds the stop.
+    }
+
     @Test fun openingOrCancellingTankSwitchNeverSilencesCriticalAlarm() {
         var state = app(tick(atSurface(0.0)))
         state = command(state, AirAlertCommand.GasAction(1))

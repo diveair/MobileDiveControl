@@ -221,6 +221,65 @@ class SealWorkflowTest {
         }
     }
 
+    @Test fun `vacuum reference survives a restart and never follows the dive`() {
+        core.advanceBle(BleSignal.Ready)
+        core.updateSensor(SensorUpdate.CoverState(true))
+        // This housing's two sensors disagree by 2.4 kPa in open air.
+        repeat(2) { sample(water = 101.2, baro = 103.6) }
+        assertTrue(motorOn in button(0x61).effects)
+        sample(water = 101.2, baro = 82.3)
+        core.updateSensor(SensorUpdate.CoverState(false))
+        repeat(3) { sample(water = 101.2, baro = 82.3) }
+        assertEquals(103.6, core.state.safety.surfaceAmbientKpa)
+        assertEquals(103.6, core.state.safety.vacuumReferenceKpa)
+        val saved = assertNotNull(monitor.last)
+
+        val restarted = ControlCore(initialState = AppState(safety = SafetyState(
+            sealMonitor = SealMonitor(snapshot = saved, wasDisconnected = true),
+        )), monotonicMs = { now }, reducer = ControlReducer(nowMs = { now }))
+        fun reading(water: Double) {
+            now += 500
+            restarted.updateSensor(SensorUpdate.WaterPressure(water))
+            restarted.updateSensor(SensorUpdate.BarometricPressure(82.3))
+        }
+        assertEquals(103.6, restarted.state.safety.vacuumReferenceKpa, "Before the housing has said anything.")
+        restarted.advanceBle(BleSignal.Ready)
+        restarted.updateSensor(SensorUpdate.CoverState(true)) // The housing can replay its open byte.
+        repeat(3) { reading(101.2) }
+        assertNull(restarted.state.safety.surfaceAmbientKpa, "A sealed housing offers no new capture.")
+        assertEquals(SealState.LeakMonitoring, restarted.state.safety.sealState)
+        assertEquals(103.6, restarted.state.safety.vacuumReferenceKpa)
+        for (depth in listOf(0.3, 1.0, 5.5, 14.0, 40.0, 90.0)) {
+            repeat(2) { reading(STANDARD_SURFACE_PRESSURE_KPA + depth * FRESHWATER_KPA_PER_METER) }
+            assertEquals(103.6, restarted.state.safety.vacuumReferenceKpa, "at $depth m")
+            assertEquals(103.6, restarted.state.safety.sealMonitor.last?.ambientKpa, "the monitor at $depth m")
+        }
+    }
+
+    @Test fun `with no saved reference the water sensor stands in only at a confirmed surface`() {
+        val surface = HousingSealTransitions.Location.Surface
+        val sealed = SafetyState(barometricPressureKpa = 82.3, waterPressureKpa = 101.2)
+        assertEquals(STANDARD_SURFACE_PRESSURE_KPA, sealed.vacuumReferenceKpa, "Surface not confirmed yet.")
+        assertEquals(101.2, sealed.copy(sealMonitor = SealMonitor(location = surface)).vacuumReferenceKpa)
+        assertEquals(STANDARD_SURFACE_PRESSURE_KPA, sealed.copy(waterPressureKpa = 238.665,
+            sealMonitor = SealMonitor(location = HousingSealTransitions.Location.Underwater)).vacuumReferenceKpa)
+        assertEquals(STANDARD_SURFACE_PRESSURE_KPA, SafetyState(sealMonitor = SealMonitor(location = surface)).vacuumReferenceKpa)
+        // The order: captured this session, then saved with the hold, then the sensor.
+        val hold = SealReading(HousingSealTransitions.Observation(surface, HousingSealTransitions.Vacuum.Stable), 21.3, 0.0, now, 103.6)
+        assertEquals(103.6, sealed.copy(sealMonitor = SealMonitor(snapshot = hold, location = surface)).vacuumReferenceKpa)
+        assertEquals(103.6, sealed.copy(sealMonitor = SealMonitor(last = hold, location = surface)).vacuumReferenceKpa)
+        assertEquals(99.0, sealed.copy(surfaceAmbientKpa = 99.0, sealMonitor = SealMonitor(last = hold, location = surface)).vacuumReferenceKpa)
+
+        // A housing sealed before this phone ever saw it: the first reading at the surface fixes the reference.
+        core.advanceBle(BleSignal.Ready)
+        core.updateSensor(SensorUpdate.CoverState(false))
+        repeat(4) { sample(water = 101.2, baro = 82.3) }
+        assertNull(core.state.safety.surfaceAmbientKpa)
+        assertEquals(101.2, core.state.safety.vacuumReferenceKpa)
+        repeat(3) { sample(water = 238.665, baro = 82.3) }
+        assertEquals(101.2, core.state.safety.vacuumReferenceKpa)
+    }
+
     @Test fun `historical verification needs both hold intervals and clears just the seal history`() {
         incident()
         startTest()
@@ -254,6 +313,32 @@ class SealWorkflowTest {
         repeat(360) { sample(baro = 80.5) }
         assertEquals(Verification.Testing, monitor.verification)
         repeat(240) { sample(baro = 80.5) }
+        assertEquals(Banner.B18, monitor.banner)
+        assertFalse(core.state.safety.capCloseReminder)
+        repeat(22) { sample(baro = 80.5) }
+        assertEquals(Banner.Status, monitor.banner)
+        assertEquals(SealState.Passed, core.state.safety.sealState)
+    }
+
+    @Test fun `leak test keeps asking for the cap after the hold starts until OK answers it`() {
+        incident()
+        startTest()
+        sample(baro = 80.5) // Target reached: the pump stops and the prompt goes up.
+        assertEquals(SealState.MotorStopping, core.state.safety.sealState)
+        assertTrue(core.state.safety.leakTestCapPrompt)
+        repeat(7) { sample(baro = 80.5) } // Some housings never send the cap-closed byte.
+        assertEquals(SealState.LeakMonitoring, core.state.safety.sealState)
+        repeat(60) { sample(baro = 80.5) } // Half a minute into the hold.
+        assertEquals(Banner.B16, monitor.banner)
+        assertTrue(core.state.safety.leakTestCapPrompt, "The hold starting must not take the prompt away")
+        val answer = button(0x50)
+        assertFalse(motorOn in answer.effects)
+        assertFalse(motorOff in answer.effects)
+        assertFalse(core.state.safety.leakTestCapPrompt)
+        assertEquals(Banner.B16, monitor.banner)
+        assertEquals(Verification.Testing, monitor.verification)
+        assertEquals(SealState.LeakMonitoring, core.state.safety.sealState)
+        repeat(540) { sample(baro = 80.5) }
         assertEquals(Banner.B18, monitor.banner)
         assertFalse(core.state.safety.capCloseReminder)
         repeat(22) { sample(baro = 80.5) }

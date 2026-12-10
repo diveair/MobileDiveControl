@@ -15,7 +15,7 @@ The public extension and stock Camera have distinct entry points. The extension 
 
 ## Nauticase routing
 
-For Portrait stills with **Blur** at levels 1–7, Nauticase requests the public Samsung CameraX BOKEH extension on a compatible lens. One extension session supplies the preview and JPEG. The housing dial changes the extension strength in place. Zero selects an unblurred image. Other effects and lenses without a compatible extension use Nauticase’s on-device renderer. That path estimates the person outline, aligns consecutive masks using face metadata when available, and composites each live frame on the GPU.
+For Portrait stills with **Blur** at levels 1–7, Nauticase requests the public Samsung CameraX BOKEH extension on a compatible lens. One extension session supplies the preview and JPEG. The housing dial changes the extension strength in place. Zero selects an unblurred image. Other effects and lenses without a compatible extension use Nauticase’s on-device renderer. So does any EV other than 0 that the extension does not apply: its session accepts only vendor-declared keys, and the S25 extension reports no EV support. The on-device renderer applies the full ±4.0 EV. That path estimates the person outline, aligns consecutive masks using face metadata when available, and composites each live frame on the GPU.
 
 The S24 reported Samsung BOKEH for rear 0.6× (camera 2), rear 1× (camera 0), rear 3× (logical camera 0 at 3×), and front (camera 1). Samsung’s own Camera app showed rear Portrait, Ready, Blur level 5 and held camera ID 23 during this check. The public API gives Nauticase Samsung processing. The different session identifiers leave exact visual parity with stock Camera unverified.
 

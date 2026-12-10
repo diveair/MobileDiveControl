@@ -40,10 +40,45 @@ internal data class StopBadge(
     val color: Color,
     val cue: StopCue? = null,
     val triangleColor: Color = color,
-    /** Amplitude of the red-to-amber flash. Zero produces a stationary triangle. */
+    /** Strength of the triangle's flash between triangleColor and flashColor. Zero produces a stationary triangle. */
     val flash: Float = 0f,
     val status: String = "",
 )
+
+// A badge never changes once made, so the countdown's quiet forms are built once and shared.
+private val quietCountdown = StopBadge(StopNotice.Countdown, DiveColors.Success)
+
+/** Green to yellow over the fifteen 0.1 m steps from the target up to the too-shallow limit. */
+private val shallowCountdown = Array(16) { StopBadge(StopNotice.Countdown, lerp(DiveColors.Success, Color.Yellow, it / 15f)) }
+
+/** The same shades with the diver's ascent named, the triangle amber as for any move the wrong way. */
+private val shallowAscent = Array(16) { shallowCountdown[it].copy(cue = StopCue.Ascending, triangleColor = DiveColors.Warning) }
+
+/**
+ * The same shades on the way back down from the too-shallow limit. The descent is the right move, so its
+ * triangle rests on green; it lights up amber at the limit, and the amber fades into the row's own colour
+ * step by step, so the flash is gone as the target arrives.
+ */
+private val shallowReturn = Array(16) {
+    shallowCountdown[it].copy(cue = StopCue.Descending, triangleColor = DiveColors.Success, flash = it / 15f)
+}
+
+/** Green to amber over the ten 0.1 m steps of the deeper guidance band. */
+private val deepShades = Array(11) { lerp(DiveColors.Success, DiveColors.Warning, it / 10f) }
+
+/** An ascent that began deeper than the quiet band keeps its green triangle through that band, up to the target. */
+private val deepReturn = StopBadge(StopNotice.Countdown, deepShades[0], StopCue.Ascending, DiveColors.Success)
+
+// At or above the too-shallow limit the row is red at every depth, so its three forms never change either.
+private val shallowAscentStop = StopBadge(StopNotice.ShallowAscent, DiveColors.Critical, StopCue.Ascending, DiveColors.Warning)
+/** The instruction to descend, for a diver holding still and while no motion is known at all. */
+private val shallowHold = StopBadge(StopNotice.Shallow, DiveColors.Critical, StopCue.Descend, DiveColors.Critical, flash = 1f)
+/** Sinking is the right move, so this triangle flashes green and amber. */
+private val shallowDescent = StopBadge(StopNotice.Recovery, DiveColors.Critical, StopCue.Descending, DiveColors.Success, flash = 1f)
+
+/** A flashing triangle's second colour: amber at full strength, fading into the row's own colour as the flash weakens. */
+internal fun flashColor(badge: StopBadge): Color =
+    if (badge.flash >= 1f) DiveColors.Warning else lerp(badge.color, DiveColors.Warning, badge.flash)
 
 internal fun stopBadge(profile: DiveProfileState, dive: DiveSession): StopBadge {
     val red = DiveColors.Critical
@@ -56,46 +91,68 @@ internal fun stopBadge(profile: DiveProfileState, dive: DiveSession): StopBadge 
     if (profile.continuationPending) return StopBadge(StopNotice.Continued, amber)
 
     val target = dive.settings.stopDepthMeters.toDouble()
-    val motion = stopMotion(profile.verticalMetersPerMinute)
-    val measuring = motion == StopMotion.Measuring
-    val uncertain = if (measuring) "MEASURING MOTION" else ""
+    // Until a rate is measured the row shows what the diver was last measured doing, and never that it is
+    // measuring. With no motion known at all, every row below gives its instruction, as for holding still.
+    val motion = profile.likelyMotion
     if (dive.phase == DiveStopPhase.TooShallow) {
-        val atLimit = compareStopDepth(depth, target - 1.5) <= 0
-        if (atLimit && motion == StopMotion.Ascending)
-            return StopBadge(StopNotice.ShallowAscent, red, StopCue.Ascending, amber)
-        if (atLimit && motion == StopMotion.Steady)
-            return StopBadge(StopNotice.Shallow, red, StopCue.Descend, red, flash = 1f)
-        // Flash only the triangle. Fade its amplitude to zero as the stationary colour reaches yellow.
+        if (compareStopDepth(depth, target - 1.5) <= 0) return when (motion) {
+            StopMotion.Ascending -> shallowAscentStop
+            StopMotion.Descending -> shallowDescent
+            StopMotion.Steady, StopMotion.Measuring -> shallowHold
+        }
+        // Deeper than the limit in this phase is the 0 m bench exercise alone. The row fades from red
+        // through yellow to green. Only the triangle flashes, green and amber on a descent, and its
+        // amber fades into the row's colour, ending as the row reaches yellow.
         val distance = (depth - (target - 1.5)).toFloat().coerceIn(0f, 1.5f)
         val shade = if (distance < .75f) lerp(red, Color.Yellow, distance / .75f)
             else lerp(Color.Yellow, green, (distance - .75f) / .75f)
+        val flash = if (motion == StopMotion.Descending) (1f - distance / .75f).coerceAtLeast(0f) else 0f
         return StopBadge(StopNotice.Recovery, shade, when (motion) {
             StopMotion.Descending -> StopCue.Descending
-            StopMotion.Steady -> StopCue.Descend
-            else -> null
-        }, flash = if (motion == StopMotion.Descending) (1f - distance / .75f).coerceAtLeast(0f) else 0f,
-            status = uncertain)
+            StopMotion.Ascending -> null
+            else -> StopCue.Descend
+        }, if (flash > 0f) green else shade, flash)
     }
     if (dive.phase == DiveStopPhase.TooDeep) return StopBadge(StopNotice.DeepPause, amber,
         if (motion == StopMotion.Descending) StopCue.Descending else null,
-        status = if (measuring) "TOO DEEP · MEASURING MOTION" else if (motion == StopMotion.Steady) "TOO DEEP" else "")
-    val aboveQuietBand = compareStopDepth(depth, target + .5) > 0
-    val returning = profile.returningFromDeep && compareStopDepth(depth, target) > 0 && motion == StopMotion.Ascending
-    if (!aboveQuietBand && !returning) return StopBadge(StopNotice.Countdown, green)
+        status = if (motion == StopMotion.Steady || motion == StopMotion.Measuring) "TOO DEEP" else "")
+    // Shallower than the target the row warms from green to yellow, a step each 0.1 m, and is
+    // yellow as the too-shallow limit (target - 1.5 m) arrives. From the step 1 m above the
+    // target, a readout of 4.0 m for a 5 m stop, a measured ascent is named. A depth that is
+    // not a number compares false and stays green.
+    val rise = (target - depth) * 10
+    if (rise >= .5) {
+        // Positive here, so adding a half and truncating rounds to the nearest step; a depth far
+        // out of range saturates at Int.MAX_VALUE and is held to the last shade.
+        val step = minOf((rise + .5).toInt(), 15)
+        // Coming back down from the too-shallow limit, the descent is named until the target reads again.
+        if (motion == StopMotion.Descending && profile.returningFromShallow) return shallowReturn[step]
+        return if (step >= 10 && motion == StopMotion.Ascending) shallowAscent[step] else shallowCountdown[step]
+    }
+    // At the target and through the half metre below it the countdown is quiet, except on an ascent
+    // that began deeper than that band.
+    if (compareStopDepth(depth, target + .5) <= 0) return if (profile.returningFromDeep &&
+        compareStopDepth(depth, target) > 0 && motion == StopMotion.Ascending) deepReturn else quietCountdown
 
-    val tenths = ((depth - target - .5) * 10).roundToInt().coerceIn(0, 10)
-    val accent = lerp(green, amber, tenths / 10f)
+    val accent = deepShades[((depth - target - .5) * 10).roundToInt().coerceIn(0, 10)]
     val cue = when (motion) {
         StopMotion.Ascending -> StopCue.Ascending
         StopMotion.Descending -> StopCue.Descending
-        StopMotion.Steady -> StopCue.Ascend
-        StopMotion.Measuring -> null
+        StopMotion.Steady, StopMotion.Measuring -> StopCue.Ascend
     }
     return StopBadge(StopNotice.Countdown, accent, cue, when (motion) {
         StopMotion.Ascending -> green
         StopMotion.Descending -> amber
         else -> accent
-    }, status = uncertain)
+    })
+}
+
+/** The DIVE CONTINUING card's motion, written after the depth; nothing while no motion is known. */
+internal fun continuationMotion(motion: StopMotion): String = when (motion) {
+    StopMotion.Descending -> " · ↓ DESCENDING"
+    StopMotion.Ascending -> " · ↑ ASCENDING"
+    StopMotion.Steady -> " · STEADY"
+    StopMotion.Measuring -> ""
 }
 
 fun safetyStopAccent(profile: DiveProfileState): Color =
@@ -159,17 +216,12 @@ fun DiveStopBanner(profile: DiveProfileState, useMetric: Boolean, modifier: Modi
     val card = modifier.widthIn(max = 430.dp).fillMaxWidth().background(background, shape)
         .border(if (compact) 1.dp else 2.dp, badge.color, shape)
     if (notice == StopNotice.Continued) {
-        val direction = when (stopMotion(profile.verticalMetersPerMinute)) {
-            StopMotion.Descending -> "↓ DESCENDING"
-            StopMotion.Ascending -> "↑ ASCENDING"
-            StopMotion.Steady -> "STEADY"
-            StopMotion.Measuring -> "MEASURING MOTION"
-        }
+        val direction = continuationMotion(profile.likelyMotion)
         Column(card.clickable(enabled = continuationOwnsOk) { onCommand(DiveSettingsCommand.ConfirmContinuationReserve) }
             .padding(horizontal = 8.dp, vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             BadgeText(heading, color, Modifier.fitAlert(Orientation.Horizontal), size = 16)
             val actionText = if (continuationOwnsOk) "   OK / MENU to confirm" else ""
-            BadgeText("$depth · $direction$actionText", Color.White, Modifier.fitAlert(Orientation.Horizontal))
+            BadgeText("$depth$direction$actionText", Color.White, Modifier.fitAlert(Orientation.Horizontal))
         }
         return
     }
@@ -242,7 +294,7 @@ private fun BadgeTriangle(badge: StopBadge, compact: Boolean) {
         bright = false
         if (badge.flash > 0) while (true) { delay(600); bright = !bright }
     }
-    val fill = if (bright && badge.flash > 0) lerp(badge.triangleColor, DiveColors.Warning, badge.flash) else badge.triangleColor
+    val fill = if (bright && badge.flash > 0) flashColor(badge) else badge.triangleColor
     val ink = if (badge.notice == StopNotice.ShallowAscent) DiveColors.Critical else fill
     Box {
         Canvas(Modifier.matchParentSize()) {

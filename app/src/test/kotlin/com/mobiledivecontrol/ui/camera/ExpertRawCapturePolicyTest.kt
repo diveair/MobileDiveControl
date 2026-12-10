@@ -57,14 +57,4 @@ class ExpertRawCapturePolicyTest {
         assertTrue((ten.frameCount - 1) * ten.intervalMillis in 599_950L..600_000L)
         assertEquals(null, astroCapturePlan("Off"))
     }
-
-    @Test
-    fun `J2000 sidereal reference matches the standard Greenwich angle`() {
-        val epoch = 946_728_000_000L // 2000-01-01 12:00:00 UTC (JD 2451545.0)
-        assertEquals(
-            280.46061837,
-            SkyGuideAstronomy.localSiderealDegrees(epoch, 0.0),
-            1e-6,
-        )
-    }
 }

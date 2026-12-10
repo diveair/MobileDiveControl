@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
@@ -73,7 +74,7 @@ internal class LoopingVideoTextureView @JvmOverloads constructor(
             if (appliedPlaybackSpeed != playbackSpeed) {
                 activePlayer.playbackParams = android.media.PlaybackParams().setSpeed(playbackSpeed)
                 appliedPlaybackSpeed = playbackSpeed
-                Log.i("RecordingPreview", "Playback speed=$playbackSpeed source=$source")
+                DiveLog.i("RecordingPreview", "Playback speed=$playbackSpeed source=$source")
             }
             if (shouldPlay) {
                 if (!activePlayer.isPlaying) activePlayer.start()

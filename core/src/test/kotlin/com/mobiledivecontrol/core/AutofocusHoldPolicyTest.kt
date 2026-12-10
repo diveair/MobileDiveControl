@@ -22,6 +22,12 @@ class AutofocusHoldPolicyTest {
     }
 
     @Test
+    fun `filming waits for real stillness before holding focus and stills keep their wait`() {
+        assertEquals(320L, AutofocusHoldPolicy.motionSettleMs(video = false))
+        assertEquals(1_500L, AutofocusHoldPolicy.motionSettleMs(video = true))
+    }
+
+    @Test
     fun `minor contrast variation does not restart autofocus`() {
         assertFalse(AutofocusHoldPolicy.isSustainedFocusLossSample(20.0, 17.0))
     }

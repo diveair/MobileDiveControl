@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
@@ -129,7 +130,7 @@ internal class SamsungPanoramaEngine private constructor(
                 val status = selectMethod.invoke(api, selection) as Int
                 submittedFrames++
                 if (submittedFrames == 1 || submittedFrames % 60 == 0) {
-                    Log.i(TAG, "selectFrames=$submittedFrames accepted=$selectedFrames " +
+                    DiveLog.i(TAG, "selectFrames=$submittedFrames accepted=$selectedFrames " +
                         "elapsedMs=${SystemClock.elapsedRealtime() - startedAtMs} " +
                         "stride=$stride elevation=$elevation status=$status")
                 }
@@ -138,7 +139,7 @@ internal class SamsungPanoramaEngine private constructor(
                 // preserve the already stitched image through the normal Save/Delete review.
                 if (status == TRACE_DIRECTION_BACK) {
                     capturing = false
-                    Log.i(TAG, "Samsung panorama reverse stop: accepted=$selectedFrames " +
+                    DiveLog.i(TAG, "Samsung panorama reverse stop: accepted=$selectedFrames " +
                         "submitted=$submittedFrames direction=$direction")
                     listener.onStopRequested()
                     return@synchronized true
@@ -225,7 +226,7 @@ internal class SamsungPanoramaEngine private constructor(
             }
             val bytes = ByteArray(size)
             source.duplicate().apply { clear(); limit(size) }.get(bytes)
-            Log.i(TAG, "Samsung JPEG ready bytes=$size selected=$selectedFrames " +
+            DiveLog.i(TAG, "Samsung JPEG ready bytes=$size selected=$selectedFrames " +
                 "submitted=$submittedFrames stopToResultMs=${SystemClock.elapsedRealtime() - stopAtMs}")
             listener.onResult(Result(
                 jpeg = bytes,
@@ -341,7 +342,7 @@ internal class SamsungPanoramaEngine private constructor(
                 engine.release()
                 throw unwrap(error)
             }
-            Log.i(TAG, "Samsung direct panorama engine initialized from $apk " +
+            DiveLog.i(TAG, "Samsung direct panorama engine initialized from $apk " +
                 "horizontalFov=$horizontalViewAngle verticalFov=$verticalViewAngle")
             return engine
         }

@@ -153,6 +153,12 @@ fun DiagnosticsScreen(
                 modifier = Modifier.width(150.dp),
             )
             DiagnosticsActionTile(
+                label = if (com.mobiledivecontrol.core.CameraCatalog.loggingEnabled(state.camera)) "Logging: On" else "Logging: Off",
+                selected = state.diagnosticsAction == DiagnosticsAction.Logging,
+                onClick = { onCommand(DiagnosticsCommand.Activate(DiagnosticsAction.Logging)) },
+                modifier = Modifier.width(170.dp),
+            )
+            DiagnosticsActionTile(
                 label = "Export",
                 selected = state.diagnosticsAction == DiagnosticsAction.Export,
                 onClick = { onCommand(DiagnosticsCommand.Activate(DiagnosticsAction.Export)) },

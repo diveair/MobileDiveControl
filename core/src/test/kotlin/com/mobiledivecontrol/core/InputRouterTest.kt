@@ -2,6 +2,7 @@ package com.mobiledivecontrol.core
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class InputRouterTest {
@@ -531,6 +532,51 @@ class InputRouterTest {
             listOf(DiagnosticsCommand.Back),
             router.route(state, HousingButtonEvent.BackOrSafety).commands,
         )
+    }
+
+    /** A leak test asks for the cap exactly as VACUUM REACHED does, so OK answers it the same way. */
+    @Test
+    fun `ok answers the leak test's close-the-cap prompt once and back still cancels the test`() {
+        val testing = SealMonitor(banner = HousingSealTransitions.Banner.B16, verification = Verification.Testing)
+        val asking = listOf(
+            SafetyState(sealMonitor = testing, sealState = SealState.MotorStopping, coverOpen = true),
+            SafetyState(sealMonitor = testing, sealState = SealState.WaitingForCoverClosed, coverOpen = true),
+            // The hold has started on pressure alone; nobody has answered for the cap yet.
+            SafetyState(sealMonitor = testing, sealState = SealState.LeakMonitoring, coverOpen = true, capCloseReminder = true),
+            SafetyState(sealMonitor = testing, sealState = SealState.Passed, coverOpen = true, capCloseReminder = true),
+        )
+        for (safety in asking) {
+            val state = readyState(mode = AppMode.CameraLive, safety = safety)
+            assertTrue(safety.leakTestCapPrompt, "The prompt is up in ${safety.sealState}")
+            assertEquals(listOf(SafetyCommand.DismissSealCheck), router.route(state, HousingButtonEvent.Ok).commands,
+                "OK answers the prompt in ${safety.sealState}")
+            assertEquals(listOf(SafetyCommand.CancelVacuumCheck), router.route(state, HousingButtonEvent.BackOrSafety).commands,
+                "Back still cancels the test in ${safety.sealState}")
+            assertEquals(listOf(CameraCommand.NavigateDown), router.route(state, HousingButtonEvent.Down).commands,
+                "Down stays with the camera in ${safety.sealState}")
+            val answered = readyState(mode = AppMode.CameraLive, safety = safety.copy(checkDismissed = true))
+            assertFalse(answered.safety.leakTestCapPrompt)
+            assertEquals(listOf(CameraCommand.Confirm), router.route(answered, HousingButtonEvent.Ok).commands,
+                "The next OK belongs to the camera in ${safety.sealState}")
+        }
+    }
+
+    @Test
+    fun `ok stays with the camera in a leak test that is not asking for the cap`() {
+        val testing = SealMonitor(banner = HousingSealTransitions.Banner.B16, verification = Verification.Testing)
+        val quiet = listOf(
+            SafetyState(sealMonitor = testing, sealState = SealState.Vacuuming, coverOpen = true),
+            // The housing reported the cap closed before the hold began, so no reminder was raised.
+            SafetyState(sealMonitor = testing, sealState = SealState.LeakMonitoring, coverOpen = false),
+            SafetyState(sealMonitor = testing, sealState = SealState.Passed, coverOpen = false),
+        )
+        for (safety in quiet) {
+            assertFalse(safety.leakTestCapPrompt, "No prompt in ${safety.sealState}")
+            val route = router.route(readyState(mode = AppMode.CameraLive, safety = safety), HousingButtonEvent.Ok)
+            assertEquals(listOf(CameraCommand.Confirm), route.commands, "OK stays with the camera in ${safety.sealState}")
+        }
+        // Outside a test the same reminder belongs to VACUUM REACHED, which has its own rule.
+        assertFalse(SafetyState(sealState = SealState.LeakMonitoring, capCloseReminder = true).leakTestCapPrompt)
     }
 
     private fun readyState(

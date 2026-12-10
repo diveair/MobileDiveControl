@@ -34,7 +34,7 @@ object AirGasWarnings {
         val session = dive.active ?: return null
         val stopDepth = minOf(dive.depthMeters ?: return null, session.settings.stopDepthMeters.toDouble())
         val creditedStopMs = if (session.stopRecommended)
-            session.stopElapsedMs.coerceIn(0, session.settings.stopDurationSeconds * 1000L) else 0
+            session.stopElapsedMs.coerceIn(0, session.stopRequiredMs) else 0
         val creditedGas = rate * (creditedStopMs / 60_000.0) * (1 + stopDepth / 10.0)
         return estimate.pressureBar - (budget - creditedGas).coerceAtLeast(0.0)
     }

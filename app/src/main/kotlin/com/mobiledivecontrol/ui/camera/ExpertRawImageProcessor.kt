@@ -27,10 +27,6 @@ internal object ExpertRawCaptureState {
     val active = mutableStateOf(false)
     val progress = mutableStateOf(0f)
     val message = mutableStateOf("")
-    val skyAzimuthDegrees = mutableStateOf(0f)
-    val skyAltitudeDegrees = mutableStateOf(35f)
-    val observerLatitudeDegrees = mutableStateOf<Double?>(null)
-    val observerLongitudeDegrees = mutableStateOf<Double?>(null)
 
     fun begin(label: String) {
         active.value = true

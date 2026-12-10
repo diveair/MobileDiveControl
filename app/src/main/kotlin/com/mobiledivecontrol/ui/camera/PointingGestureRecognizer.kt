@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -112,7 +113,7 @@ internal class PointingGestureRecognizer(
             .setRunningMode(RunningMode.VIDEO)
             .build()
         GestureRecognizer.createFromOptions(context, options).also {
-            Log.i(TAG, "On-device pointing recognizer ready (delegate=$delegate, latest-frame mode)")
+            DiveLog.i(TAG, "On-device pointing recognizer ready (delegate=$delegate, latest-frame mode)")
         }
     }.onFailure { error ->
         Log.w(TAG, "Could not initialize pointing recognizer with $delegate", error)
@@ -152,7 +153,7 @@ internal class PointingGestureRecognizer(
         if (estimate == null) return markMissing()
 
         tracker.observe(estimate, now)?.let { stable ->
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Point accepted x=${"%.3f".format(stable.normalizedX)} " +
                     "confidence=${"%.2f".format(stable.confidence)} " +
@@ -175,7 +176,7 @@ internal class PointingGestureRecognizer(
         inferenceTotalMs += elapsedMs
         inferenceMaxMs = maxOf(inferenceMaxMs, elapsedMs)
         if (inferenceSamples == INFERENCE_BENCHMARK_FRAMES) {
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Pointing pipeline benchmark avg=${inferenceTotalMs / inferenceSamples}ms " +
                     "max=${inferenceMaxMs}ms over $inferenceSamples frames",

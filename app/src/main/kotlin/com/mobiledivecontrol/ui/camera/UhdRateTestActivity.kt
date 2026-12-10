@@ -90,7 +90,9 @@ class UhdRateTestActivity : Activity() {
         super.onCreate(savedInstanceState)
         profiles = (intent.getSerializableExtra("profiles") as? ArrayList<UhdCaptureProfile>).orEmpty()
         if (profiles.isEmpty()) { finish(); return }
-        recorder = PreparedCamera2Recorder(this)
+        // Test clips never share the camera's recovery workspace; drop any a crashed test left.
+        File(noBackupFilesDir, UHD_RATE_TEST_DIRECTORY).deleteRecursively()
+        recorder = PreparedCamera2Recorder(this, UHD_RATE_TEST_DIRECTORY)
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         status = TextView(this).apply { text = "Test UHD on the ${profiles.first().lens} lens. Aim at a moving subject in good light. Each test records a short private clip and deletes it afterwards." }
         layout.addView(status)
@@ -154,7 +156,7 @@ class UhdRateTestActivity : Activity() {
         recorder.onCaptureTelemetry = { result ->
             if (measuring && SystemClock.elapsedRealtime() - start >= 500) {
                 if (needsLensCheck && expected != null && children.isNotEmpty()) {
-                    val active = result[CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID]
+                    val active = if (android.os.Build.VERSION.SDK_INT >= 29) result[CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID] else null
                     val focal = result[CaptureResult.LENS_FOCAL_LENGTH]
                     if (profile.physicalId == expected && expected in result.physicalCameraResults) lensConfirmed = true
                     else if (active != null) {
@@ -226,6 +228,9 @@ class UhdRateTestActivity : Activity() {
                             handler.post { finishAttempt(passed, message, motion != UhdMotionCheck.TooLittleMotion) }
                         }
                     } else if (token == generation) finishAttempt(false, "Test recording could not be finalized.", false)
+                    // A cancelled attempt: the recorder now hands its finalized take back instead of
+                    // deleting it, so this test clip is removed here.
+                    else file.delete()
                 })
             },
             onPresented = {},
@@ -269,7 +274,7 @@ class UhdRateTestActivity : Activity() {
             }
             val videoTiming = UhdTrackTiming(first, last, fmt.getLong(MediaFormat.KEY_DURATION))
             val audioTiming = if (aac >= 0) UhdTrackTiming(audioFirst, audioLast, formats[aac].getLong(MediaFormat.KEY_DURATION)) else null
-            android.util.Log.i("DiveUhdTest", "UHD ${profile.fps} on ${profile.lens} relay=${profile.relay}: " +
+            com.mobiledivecontrol.DiveLog.i("DiveUhdTest", "UHD ${profile.fps} on ${profile.lens} relay=${profile.relay}: " +
                 "size=${fmt.getInteger(MediaFormat.KEY_WIDTH)}x${fmt.getInteger(MediaFormat.KEY_HEIGHT)} sensorFps=$sensorFps " +
                 "samples=$samples elapsedMs=$elapsedMs video=$videoTiming audio=$audioTiming")
             if (fmt.getInteger(MediaFormat.KEY_WIDTH) != 3840 || fmt.getInteger(MediaFormat.KEY_HEIGHT) != 2160) return false

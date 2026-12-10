@@ -15,6 +15,7 @@ enum class AppMode {
 
 enum class DiagnosticsAction {
     BackToCamera,
+    Logging,
     Export,
 }
 
@@ -947,9 +948,22 @@ data class CameraCapabilities(
     val videoCaptureLens: String? = null,
     val pendingUhdRates: List<Int> = emptyList(),
     val verifiedDirectUhdRates: Set<Int> = emptySet(),
+    /** Capture rates the native Samsung LOG recorder is qualified for on this phone (FHD/UHD). */
+    val nativeLogFrameRates: Set<Int> = setOf(30),
+    /**
+     * True where the phone's camera was measured to honour manual ISO, shutter, focus and white
+     * balance in a session of 100 fps or more. Android lets a camera run all three automatically
+     * there, so they are withheld by default.
+     */
+    val highSpeedManualControls: Boolean = false,
     /** Production uses confirmed intersections. An empty list then means no selectable size. */
     val enforceResolutionList: Boolean = false,
     val timeLapseResolutions: List<String> = emptyList(),
+    /**
+     * Bit rates, in bit/s, accepted by the encoders Android selects for both AVC and HEVC. Null
+     * until probed. The Options bitrate ladder hides rungs outside this window.
+     */
+    val videoBitrateRangeBps: IntRange? = null,
 )
 
 sealed interface BottomBarItem {

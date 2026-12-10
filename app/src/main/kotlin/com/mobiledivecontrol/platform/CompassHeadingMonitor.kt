@@ -34,6 +34,42 @@ data class CompassReading(
 )
 
 /**
+ * Per-component basis change held back before republishing (an up/down tilt of 0.29 to 0.40
+ * degrees, depending on pitch). Holding it moves the 30 dp HUD arrow by about 0.2 to 0.5 px
+ * typically, and by up to about 1.85 px (at 3.0 px/dp) at steep upward pitch with roll.
+ */
+internal const val COMPASS_BASIS_PUBLISH_EPSILON = 0.005
+
+/**
+ * Whether [next] differs renderably from the last published reading. [previous] is null for
+ * the first publish after start(), which always goes through. The stabilised heading is
+ * compared exactly (it already deadbands and holds while still), wrap-safe across 0/360; the
+ * basis only on changes the HUD arrow can show, so gravity noise alone does not republish.
+ */
+internal fun compassReadingChanged(previous: CompassReading?, next: CompassReading): Boolean {
+    if (previous == null || previous.accuracy != next.accuracy) return true
+    val oldHeading = previous.headingDegrees
+    val newHeading = next.headingDegrees
+    if ((oldHeading == null) != (newHeading == null)) return true
+    if (oldHeading != null && newHeading != null &&
+        HeadingMath.shortestDelta(oldHeading, newHeading) != 0.0
+    ) return true
+    val oldBasis = previous.cameraBasis
+    val newBasis = next.cameraBasis
+    if (oldBasis == null || newBasis == null) return oldBasis !== newBasis
+    // Written as !(delta < epsilon) so a NaN component still publishes, as it did before.
+    return !(abs(oldBasis.rightEast - newBasis.rightEast) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.rightNorth - newBasis.rightNorth) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.rightUp - newBasis.rightUp) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.screenUpEast - newBasis.screenUpEast) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.screenUpNorth - newBasis.screenUpNorth) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.screenUpUp - newBasis.screenUpUp) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.forwardEast - newBasis.forwardEast) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.forwardNorth - newBasis.forwardNorth) < COMPASS_BASIS_PUBLISH_EPSILON &&
+        abs(oldBasis.forwardUp - newBasis.forwardUp) < COMPASS_BASIS_PUBLISH_EPSILON)
+}
+
+/**
  * Continuous magnetic yaw of the back-camera frame.
  *
  * Gravity supplies tilt and the calibrated magnetic-field sensor supplies absolute yaw. This
@@ -72,7 +108,9 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
     private var lastGravityAtMs = Long.MIN_VALUE
     private var lastMagneticAtMs = Long.MIN_VALUE
     private var magneticFilterStartedAtMs = Long.MIN_VALUE
+    /** Last 100 ms publish tick: a reading is evaluated there and published only if it changed. */
     private var lastPublishedAtMs = 0L
+    private var publishedSinceStart = false
     private var lastGyroAtMs = Long.MIN_VALUE
     private var lastGyroX = 0.0
     private var lastGyroY = 0.0
@@ -97,10 +135,11 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
         lastGyroZ = 0.0
         lastRawHeading = null
         lastRawHeadingAtMs = null
+        publishedSinceStart = false
         val gravityRegistered = sensorManager.registerListener(
             this,
             gravity,
-            SensorManager.SENSOR_DELAY_GAME,
+            SENSOR_PERIOD_US,
         )
         val magneticRegistered = sensorManager.registerListener(
             this,
@@ -110,7 +149,7 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
         registered = gravityRegistered && magneticRegistered
         if (registered) {
             gyroscope?.let { gyro ->
-                sensorManager.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)
+                sensorManager.registerListener(this, gyro, SENSOR_PERIOD_US)
             }
         } else {
             sensorManager.unregisterListener(this)
@@ -196,7 +235,7 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
         val raw = cameraBasis?.let(HeadingMath::cameraFrameHeading)
         if (raw == null) {
             if (now - lastPublishedAtMs >= PUBLISH_INTERVAL_MS) {
-                _reading.value = CompassReading(null, accuracy, cameraBasis)
+                publishIfChanged(CompassReading(null, accuracy, cameraBasis))
                 lastPublishedAtMs = now
             }
             return
@@ -211,6 +250,9 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
         } ?: 0.0
         val gyroHeadingSpeed = if (
             gyroscope != null &&
+            // Test the sentinel explicitly: `now - Long.MIN_VALUE` wraps negative and would pass
+            // the staleness test, so a gyro that never reported looked "fresh and motionless".
+            lastGyroAtMs != Long.MIN_VALUE &&
             now - lastGyroAtMs <= GYRO_STALE_AFTER_MS
         ) {
             // Gyroscope axes are in the device's natural frame. The un-remapped rotation matrix
@@ -232,8 +274,17 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
         // preserves the rotation matrix's pitch, roll and orthonormality.
         if (now - lastPublishedAtMs >= PUBLISH_INTERVAL_MS) {
             val stableBasis = HeadingMath.alignBasisHeading(cameraBasis, stableHeading)
-            _reading.value = CompassReading(stableHeading, accuracy, stableBasis)
+            publishIfChanged(CompassReading(stableHeading, accuracy, stableBasis))
             lastPublishedAtMs = now
+        }
+    }
+
+    // The tick advances even when nothing is published, so evaluation stays at the same 10 Hz
+    // cadence as before and a real change is published on exactly the tick it was before.
+    private fun publishIfChanged(next: CompassReading) {
+        if (compassReadingChanged(if (publishedSinceStart) _reading.value else null, next)) {
+            _reading.value = next
+            publishedSinceStart = true
         }
     }
 
@@ -250,9 +301,12 @@ class CompassHeadingMonitor(context: Context) : SensorEventListener {
 
     private companion object {
         const val PUBLISH_INTERVAL_MS = 100L
-        const val GYRO_STALE_AFTER_MS = 120L
+        /** More than two sensor periods, so one late reading does not count as silence. */
+        const val GYRO_STALE_AFTER_MS = 250L
         const val ABSOLUTE_SENSOR_STALE_AFTER_MS = 500L
-        const val MAGNETIC_SAMPLING_PERIOD_US = 20_000
+        /** The heading is shown ten times a second; reading the sensors faster only costs power. */
+        const val SENSOR_PERIOD_US = 100_000
+        const val MAGNETIC_SAMPLING_PERIOD_US = SENSOR_PERIOD_US
         const val MAGNETIC_FILTER_TIME_CONSTANT_MS = 250.0
         const val MAGNETIC_WARMUP_MS = 1_000L
     }

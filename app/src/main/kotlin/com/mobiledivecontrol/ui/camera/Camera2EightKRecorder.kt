@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -79,6 +80,8 @@ internal class Camera2EightKRecorder(
         val focusDiopters: Float?,
         /** LOG in this app is the honest public 10-bit BT.2020 HLG acquisition contract. */
         val hdrLogMode: String,
+        /** Explicit Video bitrate in bit/s, already clamped to the encoder; null keeps 100 Mb/s. LOG always keeps it. */
+        val videoBitrateBps: Int? = null,
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -159,7 +162,9 @@ internal class Camera2EightKRecorder(
             recorder.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
             recorder.setVideoSize(EIGHT_K_SIZE.width, EIGHT_K_SIZE.height)
             recorder.setVideoFrameRate(request.fps)
-            recorder.setVideoEncodingBitRate(VIDEO_BITRATE_BPS)
+            recorder.setVideoEncodingBitRate(
+                request.videoBitrateBps?.takeUnless { request.hdrLogMode == "LOG" } ?: VIDEO_BITRATE_BPS,
+            )
             // SDR lets the encoder negotiate its level for our 100 Mb/s target. Main tier
             // level 6 is limited to 60 Mb/s. LOG still requires an explicit 10-bit profile.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && request.hdrLogMode == "LOG") {
@@ -259,7 +264,7 @@ internal class Camera2EightKRecorder(
                             lastLiveRequest = request
                             recorder.start()
                             startedAtElapsedMs = SystemClock.elapsedRealtime()
-                            Log.i(
+                            DiveLog.i(
                                 TAG,
                                 "Started verified-target 7680x4320 HEVC ${request.fps}fps " +
                                     "camera=${request.cameraId} dynamicRange=${request.hdrLogMode} " +
@@ -359,6 +364,8 @@ internal class Camera2EightKRecorder(
             return
         }
         val duration = elapsedDurationMs
+        // The stop() below is this take's one finalization; fail() must not repeat it.
+        startedAtElapsedMs = 0L
         try {
             session?.stopRepeating()
             mediaRecorder?.stop()
@@ -401,7 +408,7 @@ internal class Camera2EightKRecorder(
                     )
                 }
             }
-            Log.i(TAG, "Encoded stream verified as genuine 8K HEVC: $format")
+            DiveLog.i(TAG, "Encoded stream verified as genuine 8K HEVC: $format")
         } finally {
             extractor.release()
         }
@@ -418,7 +425,13 @@ internal class Camera2EightKRecorder(
 
     private fun fail(error: Throwable) {
         Log.e(TAG, "8K recording failed", error)
-        request?.outputFile?.delete()
+        // Owner rule: an error never deletes the take. stop() writes an interrupted take's MP4
+        // index before cleanup() releases the recorder; the controller keeps the file unless it
+        // provably holds no frames. Covers surfaceDestroyed, eviction and camera errors.
+        if (startedAtElapsedMs != 0L) {
+            runCatching { session?.stopRepeating() }
+            runCatching { mediaRecorder?.stop() }
+        }
         finish(Result.failure(error))
     }
 

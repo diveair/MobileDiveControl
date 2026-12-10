@@ -56,6 +56,37 @@ val AppState.vacuumMenuAvailable: Boolean
     get() = safety.sealMonitor.dismissedVacuumSetup && (mode == AppMode.CameraLive || mode == AppMode.CameraAdjust) &&
         !camera.recordingPaused && !camera.panoramaReviewAvailable && !stopExpanded && !airAlertVisible(this)
 
+/**
+ * True while a leak test still owes the diver its "close the blue cap" prompt: the pump has stopped
+ * at target, or the hold began on pressure alone, and MENU/OK has not answered it. The same rule
+ * raises [Banner.Reached] outside a test. Pressure settles a second or two after the pump stops,
+ * long before anyone has the cap back on, so the hold starting must not take the prompt away.
+ */
+val SafetyState.leakTestCapPrompt: Boolean
+    get() = sealMonitor.banner == Banner.B16 && !checkDismissed && when (sealState) {
+        SealState.MotorStopping, SealState.WaitingForCoverClosed -> true
+        SealState.LeakMonitoring, SealState.Passed -> capCloseReminder
+        else -> false
+    }
+
+/**
+ * The surface pressure the VACUUM reading is measured against: the one the seal monitor measures
+ * against (`ambient` in [SealMonitoring.update]), so the number agrees with its verdict. In order:
+ * the pressure captured this session with the cover open; the one the monitor last used, which is
+ * saved with the hold and so survives an app restart; the water sensor, only while the housing is
+ * confirmed at the surface, where that sensor is dry and reads the local atmosphere; sea level.
+ * Under water the water sensor reads the dive, so it is never the reference there: a vacuum does
+ * not grow with depth.
+ */
+val SafetyState.vacuumReferenceKpa: Double
+    get() {
+        surfaceAmbientKpa?.let { return it }
+        val memory = sealMonitor.last ?: sealMonitor.snapshot
+        if (memory != null) return memory.ambientKpa
+        if (sealMonitor.location == Location.Surface) waterPressureKpa?.let { return it }
+        return STANDARD_SURFACE_PRESSURE_KPA
+    }
+
 internal object SealMonitoring {
     val limits = SafetyThresholds()
 

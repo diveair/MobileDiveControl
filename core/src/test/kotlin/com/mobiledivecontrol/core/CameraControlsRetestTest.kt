@@ -56,7 +56,8 @@ class CameraControlsRetestTest {
             settingValues = CameraCatalog.defaultSettingValues + ("slow_motion.lens" to "3x") + ("slow_motion.resolution" to "FHD"),
         )
         val fps = CameraCatalog.settingsFor(base).first { it.id == "slow_motion.frame_rate" }
-        assertEquals(listOf("24fps", "30fps", "60fps", "120fps", "240fps"), fps.options)
+        // 48 and 100 are selected on Save from the probed 60 and 120 fps sources (legacy menu).
+        assertEquals(listOf("24fps", "30fps", "48fps", "60fps", "100fps", "120fps", "240fps"), fps.options)
         for (value in fps.options) {
             val current = CameraCatalog.currentValue(base, fps)
             val next = reducer.reduce(AppState(camera = base), CameraCommand.NudgeSetting(fps.id, fps.options.indexOf(value) - fps.options.indexOf(current))).state.camera

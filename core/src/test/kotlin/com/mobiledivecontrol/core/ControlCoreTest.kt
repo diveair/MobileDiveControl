@@ -4,6 +4,7 @@ import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ControlCoreTest {
@@ -416,6 +417,15 @@ class ControlCoreTest {
         )
         assertEquals(DiagnosticsAction.BackToCamera, core.state.diagnosticsAction)
 
+        val loggingFocused = core.handleButtonPayload(byteArrayOf(0x10))
+        assertEquals(DiagnosticsAction.Logging, loggingFocused.state.diagnosticsAction)
+        assertTrue(CameraCatalog.loggingEnabled(loggingFocused.state.camera))
+        val loggingOff = core.handleButtonPayload(byteArrayOf(0x50))
+        assertEquals(AppMode.Diagnostics, loggingOff.state.mode)
+        assertFalse(CameraCatalog.loggingEnabled(loggingOff.state.camera))
+        // A second press goes through the command itself: the housing path drops an immediate repeat.
+        assertTrue(CameraCatalog.loggingEnabled(core.dispatch(DiagnosticsCommand.Confirm).state.camera))
+
         val exportFocused = core.handleButtonPayload(byteArrayOf(0x10))
         assertEquals(DiagnosticsAction.Export, exportFocused.state.diagnosticsAction)
 
@@ -423,7 +433,8 @@ class ControlCoreTest {
         assertEquals(AppMode.Diagnostics, exported.state.mode)
         assertEquals(listOf(PlatformEffect.ExportDiagnostics), exported.effects)
 
-        val backFocused = core.handleButtonPayload(byteArrayOf(0x40))
+        assertEquals(DiagnosticsAction.Logging, core.handleButtonPayload(byteArrayOf(0x40)).state.diagnosticsAction)
+        val backFocused = core.dispatch(DiagnosticsCommand.NavigatePrevious)
         assertEquals(DiagnosticsAction.BackToCamera, backFocused.state.diagnosticsAction)
 
         val returned = core.handleButtonPayload(byteArrayOf(0x50))
@@ -561,16 +572,17 @@ class ControlCoreTest {
     }
 
     @Test
-    fun `hyperlapse controls use the requested housing order with no options tile`() {
+    fun `hyperlapse controls use the requested housing order with an options tile for its file choice`() {
         val reducer = ControlReducer()
         val initial = CameraCatalog.launchCameraState(CameraModeId.Hyperlapse)
         val items = CameraCatalog.settingsBarItems(initial)
 
-        assertTrue(items.none { it is BottomBarItem.MoreSettings })
-        assertTrue(CameraCatalog.optionsMenuSettings(initial).isEmpty())
+        // The Options tile leads the rail, as in Video, and holds only the file choice.
+        assertEquals(BottomBarItem.MoreSettings, items.first())
+        assertEquals(listOf("hyperlapse.video_bitrate", CameraCatalog.POINTING_GESTURE_KEY), CameraCatalog.optionsMenuSettings(initial).map { it.id })
         assertEquals(
             listOf("hyperlapse.flash", "hyperlapse.grid"),
-            items.take(2).filterIsInstance<BottomBarItem.Setting>().map { it.spec.id },
+            items.drop(1).take(2).filterIsInstance<BottomBarItem.Setting>().map { it.spec.id },
         )
         val modeIndex = items.indexOfFirst { it is BottomBarItem.ModesButton }
         assertEquals(
@@ -588,7 +600,7 @@ class ControlCoreTest {
             it.spec.id == "hyperlapse.slider_assignment"
         })
 
-        val flashSelected = initial.copy(settingsCursor = 0)
+        val flashSelected = initial.copy(settingsCursor = 1)
         val torch = reducer.reduce(
             AppState(camera = flashSelected),
             CameraCommand.NavigateUp,
@@ -650,8 +662,9 @@ class ControlCoreTest {
         ).state.camera
         assertEquals("0.000", adjustedCapableFocus.settingValues["hyperlapse.manual_focus"])
 
+        // The rail still wraps from its first item, now the Options tile.
         val wrappedLeft = reducer.reduce(
-            AppState(camera = flashSelected),
+            AppState(camera = initial.copy(settingsCursor = 0)),
             CameraCommand.NavigateLeft,
         ).state.camera
         assertEquals(items.lastIndex, wrappedLeft.settingsCursor)
@@ -681,6 +694,27 @@ class ControlCoreTest {
 
         assertEquals(before, outcome.state.camera.settingValues["slow_motion.frame_rate"])
         assertEquals("Stop recording before changing frame rate.", outcome.state.lastWarning)
+    }
+
+    @Test
+    fun `video bitrate cannot change while a take is recording or paused`() {
+        val reducer = ControlReducer()
+        val camera = CameraCatalog.launchCameraState(CameraModeId.Video).copy(
+            focusedZone = CameraUiZone.SettingsPanel,
+            showMoreSettings = true,
+        )
+        val index = CameraCatalog.optionsMenuSettings(camera).indexOfFirst { it.id == "video.video_bitrate" }
+        assertTrue(index >= 0)
+
+        val idle = reducer.reduce(AppState(camera = camera), CameraCommand.AdjustOptionsItem(index, 1))
+        assertEquals("8", idle.state.camera.settingValues["video.video_bitrate"])
+
+        // The encoder target is pinned for the whole take, pauses included.
+        listOf(camera.copy(recording = true), camera.copy(recordingPaused = true)).forEach { locked ->
+            val outcome = reducer.reduce(AppState(camera = locked), CameraCommand.AdjustOptionsItem(index, 1))
+            assertEquals("Auto", outcome.state.camera.settingValues["video.video_bitrate"])
+            assertEquals("Stop recording before changing video bitrate.", outcome.state.lastWarning)
+        }
     }
 
     @Test
@@ -868,7 +902,7 @@ class ControlCoreTest {
     }
 
     @Test
-    fun `enabling log exits high speed at the best supported normal rate`() {
+    fun `log is withheld at a high speed rate and the rate stays`() {
         val reducer = ControlReducer()
         val caps = CameraCapabilities(
             availableVideoFrameRates = listOf(30, 60, 120, 240),
@@ -890,11 +924,62 @@ class ControlCoreTest {
             CameraCommand.AdjustOptionsItem(logIndex, +1),
         ).state.camera
 
-        assertEquals("On", log.settingValues["pro_video.log"])
+        assertEquals("Off", log.settingValues["pro_video.log"])
         assertEquals(
-            "30fps",
+            "120fps",
             log.settingValues["pro_video.frame_rate"],
         )
+    }
+
+    @Test
+    fun `native LOG keeps 60 fps only where the phone qualifies it`() {
+        val reducer = ControlReducer()
+        val caps = CameraCapabilities(
+            availableVideoFrameRates = listOf(30, 60, 120),
+            availableVideoResolutions = listOf("UHD 4K"),
+            videoFrameRatesByResolution = mapOf("UHD 4K" to listOf(30, 60, 120)),
+        )
+        val qualified = caps.copy(nativeLogFrameRates = setOf(30, 60))
+        fun state(caps: CameraCapabilities, fps: String, log: String) = AppState(
+            camera = CameraCatalog.launchCameraState(CameraModeId.ProVideo).copy(
+                showMoreSettings = true,
+                capabilities = caps,
+                settingValues = CameraCatalog.defaultSettingValues +
+                    ("pro_video.resolution" to "UHD 4K") +
+                    ("pro_video.frame_rate" to fps) +
+                    ("pro_video.log" to log),
+            ),
+        )
+        fun adjust(state: AppState, id: String): Map<String, String> {
+            val index = CameraCatalog.optionsMenuSettings(state.camera).indexOfFirst { it.id == id }
+            return reducer.reduce(state, CameraCommand.AdjustOptionsItem(index, +1)).state.camera.settingValues
+        }
+
+        // Turning LOG On keeps a qualified 60 fps; elsewhere it falls back to 30 fps as before.
+        val kept = adjust(state(qualified, "60fps", "Off"), "pro_video.log")
+        assertEquals("On", kept["pro_video.log"])
+        assertEquals("60fps", kept["pro_video.frame_rate"])
+        val fallback = adjust(state(caps, "60fps", "Off"), "pro_video.log")
+        assertEquals("On", fallback["pro_video.log"])
+        assertEquals("30fps", fallback["pro_video.frame_rate"])
+        val atThirty = adjust(state(qualified, "30fps", "Off"), "pro_video.log")
+        assertEquals("30fps", atThirty["pro_video.frame_rate"])
+        // At a high-speed rate LOG is withheld on every phone: only the frame-rate control leaves that rate.
+        val highSpeed = adjust(state(qualified, "120fps", "Off"), "pro_video.log")
+        assertEquals("Off", highSpeed["pro_video.log"])
+        assertEquals("120fps", highSpeed["pro_video.frame_rate"])
+
+        // Changing the capture rate turns LOG Off only when the new rate is not qualified.
+        val up = adjust(state(qualified, "30fps", "On"), "pro_video.frame_rate")
+        assertEquals("60fps", up["pro_video.frame_rate"])
+        assertEquals("On", up["pro_video.log"])
+        val upElsewhere = adjust(state(caps, "30fps", "On"), "pro_video.frame_rate")
+        assertEquals("60fps", upElsewhere["pro_video.frame_rate"])
+        assertEquals("Off", upElsewhere["pro_video.log"])
+        val upHighSpeed = adjust(state(qualified, "60fps", "On"), "pro_video.frame_rate")
+        assertEquals("120fps", upHighSpeed["pro_video.frame_rate"])
+        assertEquals("Off", upHighSpeed["pro_video.log"])
+        assertEquals(setOf(30), CameraCapabilities().nativeLogFrameRates)
     }
 
     @Test

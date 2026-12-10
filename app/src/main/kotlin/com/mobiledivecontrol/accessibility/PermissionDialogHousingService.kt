@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.accessibility
 
+import com.mobiledivecontrol.DiveLog
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
@@ -192,7 +193,7 @@ class PermissionDialogHousingService : AccessibilityService() {
 
     internal fun armPermissionSettingsFlow() {
         diveControlPermissionFlowActive = true
-        Log.i(TAG, "DiveControl permission Settings flow armed")
+        DiveLog.i(TAG, "DiveControl permission Settings flow armed")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -634,7 +635,7 @@ class PermissionDialogHousingService : AccessibilityService() {
         target.node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
         target.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         announceSelection(target)
-        Log.i(TAG, "Housing focused system choice '${target.label}'")
+        DiveLog.i(TAG, "Housing focused system choice '${target.label}'")
     }
 
     private fun navigate(snapshot: Snapshot, currentIndex: Int, forward: Boolean) {
@@ -701,7 +702,7 @@ class PermissionDialogHousingService : AccessibilityService() {
     private fun click(target: Target) {
         selectedKey = key(target)
         if (target.kind == HousingSystemTargetKind.NavigateBack) {
-            Log.i(TAG, "Housing activated system Back")
+            DiveLog.i(TAG, "Housing activated system Back")
             if (!target.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 performGlobalAction(GLOBAL_ACTION_BACK)
             }
@@ -711,12 +712,12 @@ class PermissionDialogHousingService : AccessibilityService() {
             val appLabel = applicationInfo.loadLabel(packageManager).toString()
             if (!target.label.equals(appLabel, ignoreCase = true)) {
                 announce("Navigate to $appLabel")
-                Log.i(TAG, "Housing refused unrelated permission app '${target.label}'")
+                DiveLog.i(TAG, "Housing refused unrelated permission app '${target.label}'")
                 return
             }
             diveControlPermissionFlowActive = true
         }
-        Log.i(TAG, "Housing clicked system choice '${target.label}' (${target.kind})")
+        DiveLog.i(TAG, "Housing clicked system choice '${target.label}' (${target.kind})")
         if (!target.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             target.node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
@@ -727,7 +728,7 @@ class PermissionDialogHousingService : AccessibilityService() {
             announce("Location is already ${if (enabled) "On" else "Off"}")
             return
         }
-        Log.i(TAG, "Housing setting Location master to ${if (enabled) "On" else "Off"}")
+        DiveLog.i(TAG, "Housing setting Location master to ${if (enabled) "On" else "Off"}")
         click(target)
     }
 
@@ -759,7 +760,7 @@ class PermissionDialogHousingService : AccessibilityService() {
         activeDialogSignature = signature
         dialogOpenedAtMs = now
         selectedKey = null
-        Log.i(
+        DiveLog.i(
             TAG,
             "System permission surface ${snapshot.surface} armed for housing control " +
                 "(${snapshot.targets.size} choices: ${snapshot.targets.joinToString { it.label }})",
@@ -777,7 +778,7 @@ class PermissionDialogHousingService : AccessibilityService() {
         val signature = "${snapshot.identity}|${snapshot.targets.joinToString { it.label }}|$scrollActions"
         if (signature == visibleTargetsSignature) return
         visibleTargetsSignature = signature
-        Log.i(
+        DiveLog.i(
             TAG,
             "Visible housing choices on ${snapshot.surface}: " +
                 "${snapshot.targets.joinToString { it.label }}; scrollActions=$scrollActions",

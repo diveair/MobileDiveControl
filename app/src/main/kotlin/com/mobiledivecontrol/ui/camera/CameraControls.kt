@@ -94,6 +94,8 @@ internal data class LookPlan(
     val torch: Boolean?,
     val stabilizationMode: Int?,
     val superSteady: Boolean = false,
+    /** Samsung only: the recording the session declared to the HAL (see [SamsungRecordingKeys]); null = not declared. */
+    val samsungRecording: SamsungRecording? = null,
 )
 
 internal object CameraControls {
@@ -181,6 +183,7 @@ internal object CameraControls {
         writeScene(sink, plan)
         writeStabilization(sink, plan.stabilizationMode)
         if (plan.superSteady) sink.set(SamsungSuperSteady.requestKey, 1.toByte())
+        plan.samsungRecording?.let { SamsungRecordingKeys.write(sink, it) }
         writeWhiteBalance(sink, plan.whitePoint)
         writeExposure(sink, plan.exposure)
         writeFrameRate(sink, plan.fpsRange)

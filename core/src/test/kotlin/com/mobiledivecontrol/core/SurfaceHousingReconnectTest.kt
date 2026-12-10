@@ -63,6 +63,18 @@ class SurfaceHousingReconnectTest {
         assertNull(state.safety.verifiedVacuumKpa)
     }
 
+    @Test fun `a vacuum still held but drifted since its record restarts the leak test instead of failing`() {
+        val machine = SafetyStateMachine()
+        val dayMs = 30L * 60L * 60L * 1000L
+        var state = SafetyState(verifiedVacuumKpa = 81.0, verifiedVacuumRecordedAtEpochMs = 60_000L, waterPressureKpa = 101.3)
+        repeat(2) { state = machine.apply(state, SafetySignal.BarometricPressureSample(84.5, dayMs + it * 500L)).state }
+        assertNotEquals(SealState.Failed, state.sealState)
+        assertNotEquals(SealState.Passed, state.sealState)
+        assertEquals(SealState.LeakMonitoring, state.sealState)
+        assertNull(state.verifiedVacuumKpa)
+        assertTrue(state.warning.orEmpty().contains("Repeat leak test"))
+    }
+
     @Test fun `ambient boot decision waits for external sensor and cannot clear an underwater failure`() {
         val machine = SafetyStateMachine()
         var state = SafetyState(verifiedVacuumKpa = 81.0)

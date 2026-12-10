@@ -4,6 +4,7 @@ import androidx.camera.core.ImageProxy
 import com.mobiledivecontrol.core.LinearRgb
 import com.mobiledivecontrol.core.UnderwaterFrameObservation
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.sqrt
@@ -23,12 +24,30 @@ internal class UnderwaterFrameAnalyzer {
         private const val LOG_CHROMA_MIN = -2.4
         private const val LOG_CHROMA_MAX = 2.4
         private const val SAMPLE_STRIDE = 8
+        // 640x480 at the minimum stride of 8 yields 80x60 = 4800 samples. Larger buffers widen
+        // the stride so a 12 MP frame costs the same ~4.8k reads instead of ~190k.
+        private const val TARGET_SAMPLES = 4800.0
 
         private val SRGB_TO_LINEAR = DoubleArray(256) { value ->
             val x = value / 255.0
             if (x <= 0.04045) x / 12.92 else Math.pow((x + 0.055) / 1.055, 2.4)
         }
         internal fun linearizeByte(value: Int): Double = SRGB_TO_LINEAR[value.coerceIn(0, 255)]
+
+        // ln(r / g) == ln(r) - ln(g) up to rounding. Code 0 maps to linear 0 and is never looked up:
+        // accepted samples require every linear channel above 1e-6, and code 1 is already ~3e-4.
+        private val LN_LINEAR = DoubleArray(256) { value ->
+            if (value == 0) Double.NEGATIVE_INFINITY else ln(SRGB_TO_LINEAR[value])
+        }
+
+        /** ln(linear(numerator) / linear(denominator)) for accepted 8-bit codes (1..255). */
+        internal fun logChromaRatio(numerator8: Int, denominator8: Int): Double =
+            LN_LINEAR[numerator8] - LN_LINEAR[denominator8]
+
+        internal fun sampleStride(width: Int, height: Int): Int {
+            val area = width.coerceAtLeast(0).toDouble() * height.coerceAtLeast(0).toDouble()
+            return maxOf(SAMPLE_STRIDE, ceil(sqrt(area / TARGET_SAMPLES)).toInt())
+        }
     }
 
     private val neutralRg = DoubleArray(HISTOGRAM_BINS)
@@ -37,6 +56,9 @@ internal class UnderwaterFrameAnalyzer {
     private val centreBg = DoubleArray(HISTOGRAM_BINS)
     private val surroundRg = DoubleArray(HISTOGRAM_BINS)
     private val surroundBg = DoubleArray(HISTOGRAM_BINS)
+    // Grow-only scratch for one sampled row; analyze() runs on a single analysis executor.
+    private var rowColumns = IntArray(0)
+    private var rowPixels = IntArray(0)
 
     fun analyze(
         image: ImageProxy,
@@ -67,13 +89,25 @@ internal class UnderwaterFrameAnalyzer {
         var surroundLumaSum = 0.0
         var surroundLumaWeight = 0.0
 
-        var y = SAMPLE_STRIDE / 2
+        val stride = sampleStride(image.width, image.height)
+        val columnCount = if (image.width > stride / 2) (image.width - stride / 2 - 1) / stride + 1 else 0
+        if (rowColumns.size < columnCount) {
+            rowColumns = IntArray(columnCount)
+            rowPixels = IntArray(columnCount)
+        }
+        val columns = rowColumns
+        val samples = rowPixels
+        for (column in 0 until columnCount) columns[column] = stride / 2 + column * stride
+        var y = stride / 2
         while (y < image.height) {
-            var x = SAMPLE_STRIDE / 2
-            while (x < image.width) {
+            reader.sampleRow(y, columns, columnCount, samples)
+            for (column in 0 until columnCount) {
+                val x = columns[column]
                 attempted++
-                val pixel = reader.argb(x, y)
-                if (pixel != null) {
+                val pixel = samples[column]
+                // MISSING (0) also stands for a genuine transparent-black RGBA pixel. Such a pixel
+                // has luma 0, so it is never clipped, starved or accepted: skipping it is identical.
+                if (pixel != AnalysisPixelReader.MISSING) {
                     val r8 = pixel ushr 16 and 0xff
                     val g8 = pixel ushr 8 and 0xff
                     val b8 = pixel and 0xff
@@ -89,8 +123,8 @@ internal class UnderwaterFrameAnalyzer {
                     val luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
                     if (luma in 0.015..0.94 && r > 1e-6 && g > 1e-6 && b > 1e-6) {
                         accepted++
-                        val logRg = ln(r / g).coerceIn(LOG_CHROMA_MIN, LOG_CHROMA_MAX)
-                        val logBg = ln(b / g).coerceIn(LOG_CHROMA_MIN, LOG_CHROMA_MAX)
+                        val logRg = logChromaRatio(r8, g8).coerceIn(LOG_CHROMA_MIN, LOG_CHROMA_MAX)
+                        val logBg = logChromaRatio(b8, g8).coerceIn(LOG_CHROMA_MIN, LOG_CHROMA_MAX)
                         // Mid-tones carry more chromatic information; strongly coloured pixels
                         // remain represented but cannot dominate a neutral estimate.
                         val lumaWeight = sqrt(luma * (1.0 - luma)).coerceAtLeast(0.02)
@@ -113,9 +147,8 @@ internal class UnderwaterFrameAnalyzer {
                         }
                     }
                 }
-                x += SAMPLE_STRIDE
             }
-            y += SAMPLE_STRIDE
+            y += stride
         }
         if (accepted < 32 || total(neutralRg) <= 0.0 || total(neutralBg) <= 0.0) return null
 

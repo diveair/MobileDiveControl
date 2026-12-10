@@ -94,7 +94,9 @@ object DiveProfileCodec {
 
     private fun DataOutputStream.session(s: DiveSession) {
         writeLong(s.startedAtEpochMs); settings(s.settings); writeLong(s.elapsedMs); writeDouble(s.maxDepthMeters)
-        writeInt(s.phase.ordinal); writeLong(s.stopElapsedMs); writeBoolean(s.stopStarted)
+        // Time added for rising above the band is not saved, so credit beyond the set stop time is not either.
+        writeInt(s.phase.ordinal); writeLong(s.stopElapsedMs.coerceAtMost(s.settings.stopDurationMs))
+        writeBoolean(s.stopStarted)
         writeBoolean(s.profileIncomplete); writeInt(s.outcome?.ordinal ?: -1)
         writeInt(s.samples.size)
         s.samples.forEach { writeLong(it.elapsedMs); writeDouble(it.depthMeters); writeBoolean(it.gapBefore) }

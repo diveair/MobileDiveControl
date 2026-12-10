@@ -12,6 +12,7 @@ data class CameraRailEntry(
 
 enum class CameraRailAction {
     IdleScreenDim,
+    ScreenBrightness,
     TrackHeading,
     EstablishVacuum,
     ShutOff,
@@ -62,12 +63,39 @@ object CameraCatalog {
             }
     }
     const val EV_AUTO = "Auto"
+
+    /**
+     * Whether pointing at something sets the compass target. Off unless the diver arms it: the
+     * recognizer costs about 0.2 W on the S25 and accepted points in scenes with no hand in them.
+     */
+    const val POINTING_GESTURE_KEY = "compass.pointing_gesture"
+    private val pointingGestureSetting by lazy { toggle(POINTING_GESTURE_KEY, "Pointing gesture", "Assist", "Off") }
+    fun pointingGestureArmed(camera: CameraState): Boolean = camera.settingValues[POINTING_GESTURE_KEY] == "On"
     // Stable reserved index: inserting the temporary action must not renumber capture modes.
     const val SAFETY_STOP_RAIL_INDEX = -1
     const val VACUUM_RAIL_INDEX = -2
     const val SHUT_OFF_RAIL_INDEX = -3
     const val IDLE_DIM_RAIL_INDEX = -4
     const val IDLE_DIM_KEY = "display.idle_dim"
+    const val SCREEN_BRIGHTNESS_RAIL_INDEX = -5
+
+    /** Routine log lines are written unless the diver switched them off in Diagnostics. */
+    const val LOGGING_KEY = "diagnostics.logging"
+    fun loggingEnabled(camera: CameraState): Boolean = camera.settingValues[LOGGING_KEY] != "Off"
+
+    const val SCREEN_BRIGHTNESS_KEY = "display.brightness"
+
+    /** "System" leaves the phone's own brightness (and adaptive brightness) in charge. */
+    val screenBrightnessOptions = listOf("System", "100%", "80%", "60%", "40%", "20%")
+    fun screenBrightnessValue(camera: CameraState): String =
+        camera.settingValues[SCREEN_BRIGHTNESS_KEY]?.takeIf { it in screenBrightnessOptions } ?: screenBrightnessOptions.first()
+    fun nextScreenBrightness(camera: CameraState): String =
+        screenBrightnessOptions[(screenBrightnessOptions.indexOf(screenBrightnessValue(camera)) + 1) % screenBrightnessOptions.size]
+
+    /** The window brightness to ask for, 0.2 to 1.0, or null to follow the phone. */
+    fun screenBrightnessFraction(camera: CameraState): Float? =
+        screenBrightnessValue(camera).removeSuffix("%").toIntOrNull()?.let { it.coerceIn(20, 100) / 100f }
+    private val screenBrightnessEntry = CameraRailEntry("screen_brightness", "Screen brightness", action = CameraRailAction.ScreenBrightness)
     private val idleDimEntry = CameraRailEntry("idle_dim", "Idle screen dim", action = CameraRailAction.IdleScreenDim)
     private val safetyStopEntry = CameraRailEntry("safety_stop", "Safety Stop", action = CameraRailAction.SafetyStop)
     private val vacuumEntry = CameraRailEntry("establish_vacuum", "ESTABLISH VACUUM", action = CameraRailAction.EstablishVacuum)
@@ -77,7 +105,10 @@ object CameraCatalog {
         if (vacuumAvailable) add(IndexedValue(VACUUM_RAIL_INDEX, vacuumEntry))
         add(IndexedValue(SHUT_OFF_RAIL_INDEX, shutOffEntry))
         primaryRailEntries.forEachIndexed { index, entry ->
-            if (entry.action == CameraRailAction.Diagnostics) add(IndexedValue(IDLE_DIM_RAIL_INDEX, idleDimEntry))
+            if (entry.action == CameraRailAction.Diagnostics) {
+                add(IndexedValue(SCREEN_BRIGHTNESS_RAIL_INDEX, screenBrightnessEntry))
+                add(IndexedValue(IDLE_DIM_RAIL_INDEX, idleDimEntry))
+            }
             add(IndexedValue(index, entry))
             if (index == 0 && active) add(IndexedValue(SAFETY_STOP_RAIL_INDEX, safetyStopEntry))
         }
@@ -361,7 +392,9 @@ object CameraCatalog {
                     val options = if (spec === sizeSetting) spec.options.filter { it in modeRates }
                         else modeRates[selectedSize].orEmpty().map { "${it}fps" }
                     if (options.isEmpty()) null else spec.copy(options = options,
-                        defaultValue = spec.defaultValue.takeIf { it in options } ?: options.first())
+                        defaultValue = spec.defaultValue.takeIf { it in options }
+                            ?: if (spec.id == "slow_motion.frame_rate") options.maxBy { captureFrameRateFps(it) ?: 0 }
+                            else options.first())
                 } else {
                     applyCapabilities(spec, capabilities, videoShutterCapNs, selectedResolution)
                 }
@@ -381,7 +414,7 @@ object CameraCatalog {
      */
     fun videoShutterCapNs(camera: CameraState): Long? {
         if (profile(camera.activeMode, camera.deviceVariant).captureType != CameraCaptureType.Video) return null
-        val frameRateId = modeKey(camera.activeMode) + ".frame_rate"
+        val frameRateId = modeKeys(camera.activeMode).frameRate
         val fps = captureFrameRateFps(
             camera.settingValues[frameRateId] ?: defaultSettingValues[frameRateId],
         ) ?: return null
@@ -414,28 +447,69 @@ object CameraCatalog {
     fun proVideoFrameRateOption(captureFps: Int, playbackFps: Double = captureFps.toDouble()): String =
         "${captureFps}fps/${frameRateLabel(playbackFps)}fps playback"
 
-    private class ResolvedSettings(val camera: CameraState, val settings: List<CameraSettingSpec>) {
+    private val UNREAD = Any()
+
+    /** [highSpeed]: the resolver opened a session of 100 fps or more for this snapshot. */
+    private class ResolvedSettings(val camera: CameraState, val settings: List<CameraSettingSpec>, val highSpeed: Boolean) {
         // The horizontal controls depend on this same lens, capability and settings snapshot.
         // Live exposure readouts and cursor changes update chip values without rebuilding the row.
         val barItems by lazy { buildSettingsBar(camera) }
+        // The zoom reads the lens on every step, so its entry is searched for once per snapshot,
+        // on first use. An unsynchronised race only repeats the search.
+        private var lensSpecOrUnread: Any? = UNREAD
+        val lensSpec: CameraSettingSpec?
+            get() {
+                var spec = lensSpecOrUnread
+                if (spec === UNREAD) {
+                    spec = settings.firstOrNull { it.id.endsWith(".lens") }
+                    lensSpecOrUnread = spec
+                }
+                return spec as CameraSettingSpec?
+            }
         private val isoId = settings.firstOrNull { it.id.endsWith(".iso") }?.id
         // Include the graph's own keys as well as the controls: some legacy mode prefixes differ.
-        private val choiceIds = buildSet {
-            val prefix = modeKey(camera.activeMode)
-            add("$prefix.lens")
-            add("$prefix.resolution")
-            add("$prefix.frame_rate")
+        // ISO first: it is the value that differs between the snapshots a wheel turn leaves behind.
+        private val choiceIds: Array<String> = buildSet {
+            isoId?.let(::add)
+            val keys = modeKeys(camera.activeMode)
+            add(keys.lens)
+            add(keys.resolution)
+            add(keys.frameRate)
             if (camera.activeMode == CameraModeId.Video) add("video.super_steady")
             for (spec in settings) {
                 if (spec.id.endsWith(".resolution") || spec.id.endsWith(".frame_rate") ||
                     spec.id.endsWith(".log") || spec.id == isoId) add(spec.id)
             }
+        }.toTypedArray()
+        // This snapshot's values for them, read once, and the last other map found to hold the same
+        // ones: one press reads the catalog several times with one new map. A race only repeats the comparison.
+        private val choiceValues = Array(choiceIds.size) { camera.settingValues[choiceIds[it]] }
+        @Volatile private var sameChoices: Map<String, String>? = null
+
+        private fun sameChoices(values: Map<String, String>): Boolean {
+            if (values === camera.settingValues || values === sameChoices) return true
+            for (i in choiceIds.indices) if (choiceValues[i] != values[choiceIds[i]]) return false
+            sameChoices = values
+            return true
+        }
+
+        // The selected lens, read once where its key is one of [choiceIds]: every snapshot this
+        // entry answers for then holds the same value. A race only repeats the read.
+        private var lensOrUnread: Any? = UNREAD
+
+        /** The lens [next] selects; [next] is a snapshot this entry [matches]. */
+        fun lens(next: CameraState): String? {
+            val cached = lensOrUnread
+            if (cached !== UNREAD) return cached as String?
+            val spec = lensSpec
+            val value = spec?.let { currentValue(next, it) }
+            if (spec == null || spec.id in choiceIds) lensOrUnread = value
+            return value
         }
 
         fun matches(next: CameraState) = camera.activeMode == next.activeMode &&
             camera.deviceVariant == next.deviceVariant && camera.capabilities === next.capabilities &&
-            camera.detectedLenses === next.detectedLenses &&
-            (camera.settingValues === next.settingValues || choiceIds.all { camera.settingValues[it] == next.settingValues[it] }) &&
+            camera.detectedLenses === next.detectedLenses && sameChoices(next.settingValues) &&
             (camera.sliderSensitivities === next.sliderSensitivities || isoId == null ||
                 camera.sliderSensitivities[isoId] == next.sliderSensitivities[isoId])
     }
@@ -449,12 +523,14 @@ object CameraCatalog {
     private fun resolvedSettings(camera: CameraState): ResolvedSettings {
         val recent = recentResolvedSettings
         for (entry in recent) if (entry.matches(camera)) return entry
-        val entry = ResolvedSettings(camera, resolveSettings(camera))
+        val (settings, highSpeed) = resolveSettings(camera)
+        val entry = ResolvedSettings(camera, settings, highSpeed)
         recentResolvedSettings = listOf(entry) + recent.take(7)
         return entry
     }
 
-    private fun resolveSettings(camera: CameraState): List<CameraSettingSpec> {
+    /** The settings for [camera], and whether they belong to a session of 100 fps or more. */
+    private fun resolveSettings(camera: CameraState): Pair<List<CameraSettingSpec>, Boolean> {
         val settings = settingsFor(
             camera.activeMode,
             camera.deviceVariant,
@@ -479,7 +555,7 @@ object CameraCatalog {
                 spec.copy(options = listOf("Auto") + numeric.map(Int::toString))
             }
         }
-        val lens = camera.settingValues[modeKey(camera.activeMode) + ".lens"]
+        val lens = camera.settingValues[modeKeys(camera.activeMode).lens]
         val lensCompatible = if (lens == "front" && camera.activeMode.captureType == CameraCaptureType.Video) {
             steppedSettings.map { spec ->
                 val options = when {
@@ -496,46 +572,75 @@ object CameraCatalog {
         }
         val fpsValue = captureFrameRateFps(value(".frame_rate"))
         val directUhd = value(".resolution") == "UHD 4K" && fpsValue in camera.capabilities?.verifiedDirectUhdRates.orEmpty() &&
-            camera.activeMode in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion)
+            camera.activeMode in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion) &&
+            // Native LOG owns its session at every rate it records (UHD 60 on qualifying phones).
+            !(value(".log") == "On" && camera.activeMode in setOf(CameraModeId.Video, CameraModeId.ProVideo))
         val pipeline = if (directUhd) CameraPipeline.HighSpeed else
             selectPipeline(camera.activeMode, value(".resolution"), fpsValue, value(".log") == "On",
                 camera.capabilities?.galaxyS24VideoModes == true, lens)
         val pipelineCaps = if (directUhd) PipelineCaps(manualExposure = false, manualWhiteBalance = false,
-            cropAspect = false, hdr = false) else pipelineCaps(pipeline, fpsValue)
+            cropAspect = false, hdr = false, focusPeaking = false)
+            else pipelineCaps(pipeline, fpsValue, camera.capabilities?.highSpeedManualControls == true)
+        val highSpeed = isHighSpeedSession(pipeline, fpsValue)
+        // Native LOG and the S24's dedicated UHD routes (3x UHD60, Samsung UHD slow motion) record
+        // at their vendor-fixed bit rates; an explicit target there is not offered.
+        val fixedBitrateRoute = pipeline == CameraPipeline.NativeLog || pipeline == CameraPipeline.RegularUhd ||
+            (directUhd && camera.activeMode == CameraModeId.SlowMotion && camera.capabilities?.galaxyS24VideoModes == true)
         val compatible = lensCompatible.map { spec ->
             val forced = when {
                 !pipelineCaps.manualExposure && (spec.id.endsWith(".iso") || spec.id.endsWith(".shutter_speed")) -> "Auto"
                 !pipelineCaps.manualWhiteBalance && spec.id.endsWith(".white_balance") -> WB_AUTO_CONTINUOUS
-                !pipelineCaps.manualWhiteBalance && spec.id.endsWith(".filters") -> "Off"
+                // Manual white balance at 100 fps and up is the Kelvin dial alone.
+                (!pipelineCaps.manualWhiteBalance || highSpeed) && spec.id.endsWith(".filters") -> "Off"
                 !pipelineCaps.manualWhiteBalance && spec.id.endsWith(".manual_focus") -> "AF"
-                !pipelineCaps.manualWhiteBalance && spec.id.endsWith(".focus_peaking") -> "Off"
+                !pipelineCaps.focusPeaking && spec.id.endsWith(".focus_peaking") -> "Off"
+                // Withheld, not exchanged for a slower rate: only the frame-rate control leaves a high-speed rate.
+                highSpeed && (spec.id.endsWith(".exposure_display") || spec.id.endsWith(".log") ||
+                    spec.id.endsWith(".video_stabilization") || spec.id.endsWith(".super_steady")) -> "Off"
                 lens == "0.6x" && spec.id.endsWith(".video_stabilization") -> "Off"
                 !pipelineCaps.cropAspect && spec.id.endsWith(".aspect_ratio") -> "16:9"
                 !pipelineCaps.hdr && spec.id.endsWith(".hdr") -> "Off"
                 pipeline == CameraPipeline.EightK && spec.id.endsWith(".video_format") -> "HEVC"
+                fixedBitrateRoute && spec.id.endsWith(".video_bitrate") -> VIDEO_BITRATE_AUTO
                 spec.id == "video.super_steady" && spec.status == CameraFeatureStatus.Unavailable -> "Off"
                 else -> null
             }
             if (forced != null && forced in spec.options) spec.copy(options = listOf(forced), defaultValue = forced,
-                status = CameraFeatureStatus.Unavailable, note = "This recording pipeline requires $forced.") else spec
+                status = CameraFeatureStatus.Unavailable, note = "This recording pipeline requires $forced.")
+            // Auto Underwater steers by analysis frames, which a session of 100 fps or more does not have.
+            else if (highSpeed && spec.id.endsWith(".white_balance") && WB_AUTO_UNDERWATER in spec.options)
+                spec.copy(options = spec.options - WB_AUTO_UNDERWATER)
+            else if (spec.id.endsWith(".video_bitrate")) withinEncoderBitrateRange(spec, camera.capabilities?.videoBitrateRangeBps)
+            else spec
         }
         if (camera.activeMode == CameraModeId.PortraitVideo) return compatible.map { spec ->
             if (spec.id == "portrait_video.hdr") spec.copy(options = listOf("Off"), defaultValue = "Off",
                 status = CameraFeatureStatus.Unavailable, note = "Portrait effects require an SDR stream.") else spec
-        }
-        if (camera.activeMode != CameraModeId.SlowMotion) return compatible
-        val fps = captureFrameRateFps(camera.settingValues["slow_motion.frame_rate"]
+        } to highSpeed
+        if (camera.activeMode != CameraModeId.SlowMotion) return compatible to highSpeed
+        // The rate the recorder uses: a saved rate this lens does not offer resolves as currentValue does.
+        val fps = fpsValue ?: captureFrameRateFps(camera.settingValues["slow_motion.frame_rate"]
             ?: defaultSettingValues["slow_motion.frame_rate"]) ?: 240
         return compatible.map { spec ->
             if (spec.id == "slow_motion.focus_mode" && camera.capabilities?.manualFocusSupported == false) {
                 spec.copy(options = listOf("Fixed focus"), defaultValue = "Fixed focus",
                     note = "This lens has fixed focus.")
-            } else if (spec.id == "slow_motion.focus_mode" && fps >= 120) {
-                // Camera2 replaces AF_AUTO with CONTINUOUS_VIDEO in constrained sessions.
+            } else if (spec.id == "slow_motion.focus_mode" && slowMotionSourceFps(fps) >= 120) {
+                // Camera2 replaces AF_AUTO with CONTINUOUS_VIDEO in constrained sessions; 100 fps
+                // records a constrained 120 fps source.
                 spec.copy(options = listOf("Continuous AF"), defaultValue = "Continuous AF",
-                    note = "120/240 fps capture uses continuous autofocus required by the camera.")
+                    note = "100/120/240 fps capture uses continuous autofocus required by the camera.")
+            } else if (spec.id == "slow_motion.playback_fps") {
+                // A take is never written faster than it was captured (effectivePlaybackFps), so only
+                // Match capture and rates at or below the capture rate are offered.
+                val options = spec.options.filter { it == MATCH_CAPTURE || selectedPlaybackFps(it, fps) <= fps }
+                spec.copy(options = options, defaultValue = spec.defaultValue.takeIf { it in options } ?: MATCH_CAPTURE)
+            } else if (spec.id == "slow_motion.audio_recording" && slowMotionSourceFps(fps) != fps && "Off" in spec.options) {
+                // Save keeps 48/100 fps as a video-only selection of real frames, as in the legacy app.
+                spec.copy(options = listOf("Off"), defaultValue = "Off", status = CameraFeatureStatus.Unavailable,
+                    note = "This recording pipeline requires Off.")
             } else spec
-        }
+        } to highSpeed
     }
 
     private fun applyCapabilities(
@@ -603,10 +708,16 @@ object CameraCatalog {
                     ev == null || ev in caps.evMin..caps.evMax
                 }
             spec.id in captureRateIds && !caps?.videoFrameRatesByResolution.isNullOrEmpty() -> {
-                val rates = caps!!.videoFrameRatesByResolution[selectedResolution].orEmpty().filter { it > 0 }.distinct().sorted()
-                val options = rates.map { "${it}fps" }
+                val probed = caps!!.videoFrameRatesByResolution[selectedResolution].orEmpty().filter { it > 0 }
+                // Slow Motion also offers 48/100 wherever their 60/120 source is probed. A UHD
+                // source recorded only through a qualified direct profile cannot feed them.
+                val frameSelected = if (spec.id != "slow_motion.frame_rate") emptySet() else
+                    slowMotionFrameSelectedSources.filterValues { source -> source in probed &&
+                        !(selectedResolution == "UHD 4K" && source in caps.verifiedDirectUhdRates) }.keys
+                val options = (probed + frameSelected).distinct().sorted().map { "${it}fps" }
                 if (options.isEmpty()) null else spec.copy(options = options,
-                    defaultValue = spec.defaultValue.takeIf { it in options } ?: options.first())
+                    defaultValue = spec.defaultValue.takeIf { it in options }
+                        ?: if (spec.id == "slow_motion.frame_rate") options.last() else options.first())
             }
             spec.id.endsWith(".frame_rate") && !caps?.availableVideoFrameRates.isNullOrEmpty() -> {
                 // The FPS menu belongs to the selected size on the selected lens.
@@ -783,6 +894,21 @@ object CameraCatalog {
     private fun modeKey(mode: CameraModeId): String =
         primaryRailEntries.firstOrNull { it.mode == mode }?.key ?: mode.name.lowercase()
 
+    /** A mode's own setting keys. Every resolve reads them, so each mode's are built once. */
+    private class ModeKeys(prefix: String) {
+        val lens = "$prefix.lens"
+        val resolution = "$prefix.resolution"
+        val frameRate = "$prefix.frame_rate"
+    }
+
+    private object ModeKeyCache {
+        // A race only builds one mode's keys twice.
+        val keys = arrayOfNulls<ModeKeys>(enumValues<CameraModeId>().size)
+    }
+
+    private fun modeKeys(mode: CameraModeId): ModeKeys =
+        ModeKeyCache.keys[mode.ordinal] ?: ModeKeys(modeKey(mode)).also { ModeKeyCache.keys[mode.ordinal] = it }
+
     fun primaryIndexForMode(mode: CameraModeId): Int {
         val direct = primaryRailEntries.indexOfFirst { it.mode == mode }
         return if (direct >= 0) direct else 0
@@ -794,6 +920,7 @@ object CameraCatalog {
 
     fun highlightedPrimaryEntry(camera: CameraState): CameraRailEntry {
         if (camera.highlightedPrimaryIndex == IDLE_DIM_RAIL_INDEX) return idleDimEntry
+        if (camera.highlightedPrimaryIndex == SCREEN_BRIGHTNESS_RAIL_INDEX) return screenBrightnessEntry
         if (camera.highlightedPrimaryIndex == SHUT_OFF_RAIL_INDEX) return shutOffEntry
         if (camera.highlightedPrimaryIndex == VACUUM_RAIL_INDEX) return vacuumEntry
         if (camera.highlightedPrimaryIndex == SAFETY_STOP_RAIL_INDEX) return safetyStopEntry
@@ -828,6 +955,46 @@ object CameraCatalog {
         return modesIndex.coerceAtLeast(0)
     }
 
+    /** The lens the camera opens for this state, as the camera runtime resolves it; null where the mode has none. */
+    fun selectedLens(camera: CameraState): String? =
+        resolvedSettings(camera).lens(camera)
+
+    /**
+     * The zoom ratio the camera opens [lens] at: the lens's own ratio (0.6 for the 0.6x lens),
+     * 1.0 for the front camera and for a mode without a lens choice.
+     */
+    fun lensZoomFactor(lens: String?): Double = when (lens) {
+        null, "1x", "front" -> 1.0
+        "0.6x" -> 0.6
+        else -> lens.removeSuffix("x").toDoubleOrNull() ?: 1.0
+    }
+
+    /**
+     * The lowest zoom ratio the selected lens and rate allow. A session of 100 fps or more stays
+     * on its lens, so zoom stops at that lens's own ratio, or at the camera's highest ratio where
+     * that is lower; otherwise the 0.6x lens, where the phone has one, is the widest view.
+     */
+    fun minimumZoom(camera: CameraState): Double {
+        val resolved = resolvedSettings(camera)
+        val lens = resolved.lens(camera)
+        if (resolved.highSpeed) return lensZoomFactor(lens).coerceAtMost(camera.capabilities?.zoomMaxRatio ?: 8.0)
+        return if (lens != "front" && "0.6x" in camera.detectedLenses) 0.6 else 1.0
+    }
+
+    /** True where [camera] opens a session of 100 fps or more. */
+    fun recordsHighSpeed(camera: CameraState): Boolean = resolvedSettings(camera).highSpeed
+
+    /** The entry a session of 100 fps or more gives [settingId], else null. */
+    fun highSpeedEntry(camera: CameraState, settingId: String): CameraSettingSpec? {
+        val resolved = resolvedSettings(camera)
+        if (!resolved.highSpeed) return null
+        return resolved.settings.firstOrNull { it.id == settingId }
+    }
+
+    /** The entry for [settingId] where a session of 100 fps or more withholds it, else null. */
+    fun highSpeedWithheld(camera: CameraState, settingId: String): CameraSettingSpec? =
+        highSpeedEntry(camera, settingId)?.takeIf { it.status == CameraFeatureStatus.Unavailable }
+
     fun launchCameraState(
         activeMode: CameraModeId,
         deviceVariant: GalaxyDeviceVariant = GalaxyDeviceVariant.S26Ultra,
@@ -836,6 +1003,23 @@ object CameraCatalog {
         focusCurveModes: Map<String, FocusCurveMode> = defaultFocusCurveModes,
         showMoreSettings: Boolean = false,
         detectedLenses: List<String> = emptyList(),
+    ): CameraState {
+        // The camera opens on the saved lens at that lens's own ratio, so the zoom starts there too.
+        return launchState(activeMode, deviceVariant, settingValues, sliderSensitivities, focusCurveModes,
+            showMoreSettings, detectedLenses).let { state ->
+            val zoom = lensZoomFactor(selectedLens(state))
+            if (zoom == state.zoomFactor) state else state.copy(zoomFactor = zoom)
+        }
+    }
+
+    private fun launchState(
+        activeMode: CameraModeId,
+        deviceVariant: GalaxyDeviceVariant,
+        settingValues: Map<String, String>,
+        sliderSensitivities: Map<String, SliderSensitivity>,
+        focusCurveModes: Map<String, FocusCurveMode>,
+        showMoreSettings: Boolean,
+        detectedLenses: List<String>,
     ): CameraState {
         return CameraState(
             activeMode = activeMode,
@@ -867,9 +1051,11 @@ object CameraCatalog {
      *
      * Hyperlapse and the native-style compact modes keep their capture controls on the
      * housing-navigable rail. Modes whose complete top-level catalog fits do not retain a
-     * redundant Options tile; Video keeps it for its four secondary processing choices.
+     * redundant Options tile; Video keeps it for its secondary processing choices, and the
+     * other recording modes (Slow Motion, Hyperlapse, Portrait Video) for their file options
+     * such as Video bitrate.
      *
-     *   Flash · Guides · Day/Night · Lens · Duration · EV · [HYPERLAPSE] · Focus · Speed · Resolution · Format · Gallery
+     *   Options · Flash · Guides · Day/Night · Lens · Duration · EV · [HYPERLAPSE] · Focus · Speed · Resolution · Format · Gallery
      *
      * [optionsMenuSettings] is derived from the actual bar setting IDs. Opening the vertical
      * Options panel therefore never reflows this bar, moves its cursor, or duplicates controls
@@ -972,6 +1158,7 @@ object CameraCatalog {
 
         if (mode == CameraModeId.Hyperlapse) {
             return buildList {
+                add(BottomBarItem.MoreSettings)
                 flash?.let { add(BottomBarItem.Setting(it)) }
                 hyperlapseGuides?.let { add(BottomBarItem.Setting(it)) }
                 hyperlapseDayNight?.let { add(BottomBarItem.Setting(it)) }
@@ -992,6 +1179,7 @@ object CameraCatalog {
 
         if (mode == CameraModeId.SlowMotion) {
             return buildList {
+                add(BottomBarItem.MoreSettings)
                 flash?.let { add(BottomBarItem.Setting(it)) }
                 guides?.let { add(BottomBarItem.Setting(it)) }
                 hdr?.let { add(BottomBarItem.Setting(it)) }
@@ -1008,6 +1196,7 @@ object CameraCatalog {
 
         if (mode == CameraModeId.PortraitVideo) {
             return buildList {
+                add(BottomBarItem.MoreSettings)
                 flash?.let { add(BottomBarItem.Setting(it)) }
                 guides?.let { add(BottomBarItem.Setting(it)) }
                 hdr?.let { add(BottomBarItem.Setting(it)) }
@@ -1137,7 +1326,7 @@ object CameraCatalog {
     )
 
     private fun selectedResolution(camera: CameraState): String? {
-        val id = modeKey(camera.activeMode) + ".resolution"
+        val id = modeKeys(camera.activeMode).resolution
         return camera.settingValues[id] ?: defaultSettingValues[id]
     }
 
@@ -1158,13 +1347,20 @@ object CameraCatalog {
                 .filter { it.id.endsWith(".focus_peaking") || it.id.endsWith(".focus_curve") }
                 .mapTo(horizontalIds) { it.id }
         }
-        val extras = allSettings.filterNot {
+        val modeExtras = allSettings.filterNot {
             it.id in horizontalIds || (it.id.endsWith(".aspect_ratio") && it.options == listOf("Full"))
         } + if (camera.activeMode in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion) &&
             camera.capabilities?.pendingUhdRates?.isNotEmpty() == true) {
             listOf(CameraSettingSpec("verify_uhd", "Test UHD capture rates", "Video", CameraSettingKind.Choice,
                 listOf("Open"), "Open"))
         } else emptyList()
+        // One switch for every mode: arming it in one mode's Options arms it in all of them. A mode
+        // with no Options panel does not grow one for it.
+        val extras = if (modeExtras.isEmpty()) modeExtras else modeExtras + pointingGestureSetting
+        // Slow Motion's Options tile exists only to reach Video bitrate. Its other extras (Playback FPS,
+        // Audio recording, Focus mode, the UHD rate test) were never reachable from the housing in
+        // Slow Motion and keep their resolved values.
+        if (camera.activeMode == CameraModeId.SlowMotion) return extras.filter { it.id.endsWith(".video_bitrate") }
         if (camera.activeMode !in setOf(CameraModeId.Pro, CameraModeId.ProVideo)) return extras
 
         val locations = camera.recordingSaveLocations.ifEmpty { listOf(RecordingSaveLocation.Default) }
@@ -1188,6 +1384,7 @@ object CameraCatalog {
                 "pro_video.resolution",
                 "pro_video.frame_rate",
                 "pro_video.playback_fps",
+                "pro_video.video_bitrate",
                 "pro_video.guides",
                 "pro_video.aspect_ratio",
                 "pro_video.metering",
@@ -1264,7 +1461,9 @@ object CameraCatalog {
             // Focus pulls can fall between the UI's detents.
             value
         } else {
-            value.takeIf { it in spec.options } ?: spec.defaultValue
+            value.takeIf { it in spec.options }
+                ?: if (spec.id.endsWith(".video_bitrate")) nearestVideoBitrateOption(value, spec.options, spec.defaultValue)
+                else spec.defaultValue
         }
     }
 
@@ -1371,6 +1570,11 @@ object CameraCatalog {
             clippedSettings
                 .filter { spec -> spec.kind != CameraSettingKind.Slider }
                 .forEach choiceLoop@{ spec ->
+                    // Read-time resolution (currentValue) handles a bitrate the route or encoder
+                    // does not offer, and the Slow Motion playback and audio choices a capture rate
+                    // does not offer; the stored choice survives for the next route or rate that does.
+                    if (spec.id.endsWith(".video_bitrate") || spec.id == "slow_motion.playback_fps" ||
+                        spec.id == "slow_motion.audio_recording") return@choiceLoop
                     var stored = values[spec.id] ?: return@choiceLoop
                     if (spec.id == "pro_video.frame_rate" && '/' in stored) {
                         stored = captureFrameRateFps(stored)
@@ -1727,13 +1931,6 @@ object CameraCatalog {
                     "Captures and averages registered samples across the selected real duration for lower noise and stronger star detail.",
                 ),
                 toggle(
-                    "expert.sky_guide",
-                    "Sky Guide",
-                    "Expert RAW Labs",
-                    status = CameraFeatureStatus.Confirmed,
-                    note = "Shows a live heading-and-attitude sky reference with constellation linework while Astrophoto is active.",
-                ),
-                toggle(
                     "expert.astro_portrait",
                     "Astro Portrait",
                     "Expert RAW Labs",
@@ -1995,6 +2192,7 @@ object CameraCatalog {
                     CameraFeatureStatus.Confirmed,
                     "HEVC and H.265 are two names for the same codec; this selects Android's HEVC encoder.",
                 ),
+                videoBitrateSetting("hyperlapse"),
                 choice(
                     "hyperlapse.recording_time",
                     "Recording time",
@@ -2054,6 +2252,7 @@ object CameraCatalog {
                 ),
                 choice("video.frame_rate", "Capture FPS", "Core", frameRates, "30fps"),
                 playbackSetting("video"),
+                videoBitrateSetting("video"),
                 choice("video.aspect_ratio", "Aspect ratio", "Core", videoAspectRatios(), "16:9"),
                 choice("video.lens", "Lens", "Core", lenses, "1x"),
                 choice("video.flash", "Flash / Torch", "Core", listOf("Off", "Torch"), "Off"),
@@ -2112,6 +2311,7 @@ object CameraCatalog {
                     "30fps",
                 ),
                 playbackSetting("pro_video"),
+                videoBitrateSetting("pro_video"),
                 choice(
                     "pro_video.aspect_ratio",
                     "Aspect ratio",
@@ -2151,6 +2351,7 @@ object CameraCatalog {
             choice("portrait_video.aspect_ratio", "Aspect ratio", "Core", videoAspectRatios(), "16:9"),
             choice("portrait_video.resolution", "Video size", "Core", listOf("FHD", "UHD 4K"), "FHD"),
             choice("portrait_video.frame_rate", "Frame rate", "Core", listOf("30fps"), "30fps"),
+            videoBitrateSetting("portrait_video"),
             choice("portrait_video.flash", "Flash / Torch", "Core", listOf("Off", "Torch"), "Off"),
             slider("portrait_video.exposure", "EV", "Core", evQuickOptions, "0.0", supportsSensitivity = false),
                 choice(
@@ -2204,8 +2405,9 @@ object CameraCatalog {
                 listOf("24fps", "30fps", "48fps", "60fps", "100fps", "120fps", "240fps"),
                 "60fps",
             ),
-            playbackSetting("slow_motion"),
-            toggle("slow_motion.audio_recording", "Audio recording", "Audio", "On"),
+            playbackSetting("slow_motion", SLOW_MOTION_PLAYBACK_DEFAULT),
+            videoBitrateSetting("slow_motion"),
+            toggle("slow_motion.audio_recording", "Audio recording", "Audio", "Off"),
             choice("slow_motion.lens", "Lens", "Core", lenses, "1x"),
             choice("slow_motion.flash", "Flash / Torch", "Core", listOf("Off", "Torch"), "Off"),
             slider("slow_motion.exposure", "EV", "Core", evQuickOptions, "0.0", supportsSensitivity = false),
@@ -2315,10 +2517,70 @@ object CameraCatalog {
         listOf(24, 25, 30, 48, 50, 60, 90, 100, 120, 240).map { "${it}fps" }
 
     const val MATCH_CAPTURE = "Match capture"
+    /** Slow Motion's legacy output clock: unless the diver picks another rate, a take plays at 30 fps. */
+    const val SLOW_MOTION_PLAYBACK_DEFAULT = "30fps"
     private val captureRateIds = setOf("video.frame_rate", "pro_video.frame_rate", "slow_motion.frame_rate")
-    private fun playbackSetting(prefix: String) = choice("$prefix.playback_fps", "Playback FPS", "File",
+    private fun playbackSetting(prefix: String, defaultValue: String = MATCH_CAPTURE) = choice("$prefix.playback_fps", "Playback FPS", "File",
         listOf(MATCH_CAPTURE, "23.976fps", "24fps", "25fps", "29.97fps", "30fps", "48fps", "50fps", "60fps", "100fps", "120fps", "240fps"),
-        MATCH_CAPTURE)
+        defaultValue)
+
+    /** Auto keeps each recording route's own encoder bit rate, exactly as the legacy app recorded. */
+    const val VIDEO_BITRATE_AUTO = "Auto"
+
+    /** Explicit real-time encoder targets in Mbit/s, stored as bare numbers. */
+    private val videoBitrateLadderMbps = listOf(8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160)
+
+    private fun videoBitrateSetting(prefix: String) = choice("$prefix.video_bitrate", "Video bitrate", "File",
+        listOf(VIDEO_BITRATE_AUTO) + videoBitrateLadderMbps.map(Int::toString), VIDEO_BITRATE_AUTO)
+
+    /** A stored bit rate in whole Mbit/s; null for Auto and for anything that is not a positive whole number. */
+    fun videoBitrateMbps(value: String?): Int? = value?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+
+    /**
+     * The offered rung for a stored value that is not on the current ladder: the highest offered
+     * rung at or below it, else the lowest offered rung. Unparseable values resolve to [fallback].
+     */
+    internal fun nearestVideoBitrateOption(value: String, options: List<String>, fallback: String): String {
+        val wanted = videoBitrateMbps(value) ?: return fallback
+        var below: String? = null
+        var belowMbps = 0
+        var lowest: String? = null
+        var lowestMbps = Int.MAX_VALUE
+        for (option in options) {
+            val mbps = videoBitrateMbps(option) ?: continue
+            if (mbps <= wanted && mbps > belowMbps) { below = option; belowMbps = mbps }
+            if (mbps < lowestMbps) { lowest = option; lowestMbps = mbps }
+        }
+        return below ?: lowest ?: fallback
+    }
+
+    /** Hides explicit rungs outside the encoders' window. Auto always remains. */
+    private fun withinEncoderBitrateRange(spec: CameraSettingSpec, rangeBps: IntRange?): CameraSettingSpec {
+        if (rangeBps == null) return spec
+        val options = spec.options.filter { option ->
+            val mbps = videoBitrateMbps(option) ?: return@filter true
+            mbps.toLong() * 1_000_000L in rangeBps.first.toLong()..rangeBps.last.toLong()
+        }
+        return if (options.size == spec.options.size) spec else spec.copy(options = options)
+    }
+
+    /**
+     * 48 and 100 fps Slow Motion are effective cadences, as in the legacy app: the camera records
+     * 60 / 120 fps and Save keeps the selected share of real frames. Nothing is interpolated.
+     */
+    private val slowMotionFrameSelectedSources = mapOf(48 to 60, 100 to 120)
+
+    /** Sensor cadence that records a Slow Motion capture rate. */
+    fun slowMotionSourceFps(captureFps: Int): Int = slowMotionFrameSelectedSources[captureFps] ?: captureFps
+
+    /**
+     * The rate a take is written at. Slow Motion never plays faster than it captured: a 24 or
+     * 30 fps take stays real time at the 30 fps default instead of being sped up.
+     */
+    fun effectivePlaybackFps(mode: CameraModeId, value: String?, captureFps: Int): Double {
+        val selected = selectedPlaybackFps(value, captureFps)
+        return if (mode == CameraModeId.SlowMotion && captureFps > 0) minOf(selected, captureFps.toDouble()) else selected
+    }
 
     fun selectedPlaybackFps(value: String?, captureFps: Int): Double =
         value?.removeSuffix("fps")?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: captureFps.toDouble()

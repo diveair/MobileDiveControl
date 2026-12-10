@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -172,7 +173,7 @@ internal class HyperlapseNightAccumulator(private val width: Int, private val he
                 val surface = checkNotNull(inputSurface)
                 pendingPreview?.let { attachPreview(it, previewViewWidth, previewViewHeight) }
                 pendingEncoder?.let { attachEncoder(it) }
-                Log.i(TAG, "Night accumulator ${width}x$height float=$floatAccumulation")
+                DiveLog.i(TAG, "Night accumulator ${width}x$height float=$floatAccumulation")
                 main.post { if (!released) onInputSurfaceReady(surface) }
             } catch (error: Throwable) {
                 Log.e(TAG, "Night accumulator setup failed", error)
@@ -642,7 +643,7 @@ internal class HyperlapseNightAccumulator(private val width: Int, private val he
         }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         if (!ok) {
-            Log.i(TAG, "Accumulation format 0x${Integer.toHexString(internalFormat)} unavailable status=0x${Integer.toHexString(status)}")
+            DiveLog.i(TAG, "Accumulation format 0x${Integer.toHexString(internalFormat)} unavailable status=0x${Integer.toHexString(status)}")
             ids[0] = framebuffer
             GLES20.glDeleteFramebuffers(1, ids, 0)
             ids[0] = texture

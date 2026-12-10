@@ -21,4 +21,16 @@ internal class OpticalFocusTravel(val near: Float, val far: Float = 0f) {
         else sqrt(4.0 * far * (diopters - far).coerceAtLeast(0.0))
         return (1.0 - distance / near).coerceIn(0.0, 1.0)
     }
+
+    /**
+     * How far a measured lens plane lies beyond the measured infinity, where [dial] clamps to
+     * 1.0 and the curve cannot express it (negative diopters). Zero inside the curve and on
+     * every lens without a far measurement.
+     */
+    fun seedOffset(seed: Double): Double =
+        if (far > 0f && seed.isFinite() && seed < far) seed.coerceAtLeast(0.0) - far else 0.0
+
+    /** The curve at [dial], displaced by [residual] diopters; exactly [diopters] for a zero residual. */
+    fun diopters(dial: Double, residual: Double): Float =
+        if (residual == 0.0) diopters(dial) else (diopters(dial) + residual).toFloat().coerceAtLeast(0f)
 }

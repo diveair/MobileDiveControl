@@ -12,10 +12,6 @@ internal fun startupRuntimePermissionGroups(
     add(bluetoothPermissions.map { it to "Nearby devices  —  to find your housing" })
     add(listOf(Manifest.permission.CAMERA to "Camera  —  for photos and video"))
     add(listOf(Manifest.permission.RECORD_AUDIO to "Microphone  —  for video audio"))
-    add(listOf(
-        Manifest.permission.ACCESS_COARSE_LOCATION to "Location/GPS  —  for dive position and Sky Guide",
-        Manifest.permission.ACCESS_FINE_LOCATION to "Precise GPS  —  for accurate dive position and Sky Guide",
-    ))
     // Android 10+ allows access to media created by this app without a library-wide grant.
     if (sdkInt <= Build.VERSION_CODES.P) {
         add(listOf(

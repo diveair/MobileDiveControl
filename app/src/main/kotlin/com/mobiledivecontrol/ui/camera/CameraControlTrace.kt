@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraManager
@@ -12,7 +13,7 @@ import com.mobiledivecontrol.BuildConfig
 import java.util.concurrent.ConcurrentHashMap
 import java.util.WeakHashMap
 
-/** Passive debug evidence for manual verification; never submits or modifies a request. */
+/** Passive engineering-build evidence for manual verification; never submits or modifies a request. */
 internal object CameraControlTrace {
     data class FocusSample(val atMs: Long, val pipeline: String, val requested: Float?, val actual: Float?, val afMode: Int?,
         val actuator: Int?, val physicalId: String?, val focalLength: Float?, val frameDurationNs: Long?)
@@ -35,14 +36,14 @@ internal object CameraControlTrace {
     private val sessionKeys = WeakHashMap<CameraCaptureSession, TraceKeys>()
 
     fun record(pipeline: String, request: CaptureRequest, result: CaptureResult, context: Context, session: CameraCaptureSession) {
-        if (!BuildConfig.DEBUG) return
+        if (!BuildConfig.ENGINEERING || !com.mobiledivecontrol.DiveLog.enabled) return
         val now = SystemClock.elapsedRealtime()
         if (now - (lastAt[pipeline] ?: 0L) < 1000L) return
         lastAt[pipeline] = now
         focusSample = FocusSample(now, pipeline, request.get(CaptureRequest.LENS_FOCUS_DISTANCE),
             result.get(CaptureResult.LENS_FOCUS_DISTANCE), result.get(CaptureResult.CONTROL_AF_MODE),
             runCatching { result.get(actuatorKey)?.getOrNull(3) }.getOrNull(),
-            if (android.os.Build.VERSION.SDK_INT >= 28)
+            if (android.os.Build.VERSION.SDK_INT >= 29)
                 result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null,
             result.get(CaptureResult.LENS_FOCAL_LENGTH), result.get(CaptureResult.SENSOR_FRAME_DURATION))
         runCatching {
@@ -59,8 +60,8 @@ internal object CameraControlTrace {
             val resultKeys = keys?.results ?: result.keys.filter { relevant(it.name) }
             val requested = requestKeys.mapNotNull { key -> request.get(key)?.let { "${key.name}=$it" } }.joinToString()
             val actual = resultKeys.mapNotNull { key -> result.get(key)?.let { "${key.name}=$it" } }.joinToString()
-            Log.d("DiveControls", "$pipeline request: $requested")
-            Log.d("DiveControls", "$pipeline result: $actual")
+            DiveLog.d("DiveControls", "$pipeline request: $requested")
+            DiveLog.d("DiveControls", "$pipeline result: $actual")
         }
     }
 }

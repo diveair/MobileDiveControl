@@ -30,6 +30,21 @@ class SlowMotionSettingsTest {
     }
 
     @Test
+    fun `a new slow motion capture rate restores the 30 fps playback default`() {
+        val reducer = ControlReducer()
+        val initial = CameraCatalog.launchCameraState(CameraModeId.SlowMotion).let {
+            it.copy(settingValues = it.settingValues + ("slow_motion.playback_fps" to CameraCatalog.MATCH_CAPTURE))
+        }
+        val fpsIndex = CameraCatalog.settingsBarItems(initial)
+            .indexOfFirst { it is BottomBarItem.Setting && it.spec.id == "slow_motion.frame_rate" }
+        assertTrue(fpsIndex >= 0)
+        val camera = initial.copy(focusedZone = CameraUiZone.SettingsPanel, settingsCursor = fpsIndex)
+        val down = reducer.reduce(AppState(camera = camera), CameraCommand.NavigateDown).state.camera
+        assertEquals("48fps", down.settingValues["slow_motion.frame_rate"])
+        assertEquals(CameraCatalog.SLOW_MOTION_PLAYBACK_DEFAULT, down.settingValues["slow_motion.playback_fps"])
+    }
+
+    @Test
     fun `a late high speed profile preserves the playback rate selected for review`() {
         val initial = CameraCatalog.launchCameraState(CameraModeId.SlowMotion)
         val requested = initial.copy(
@@ -82,11 +97,13 @@ class SlowMotionSettingsTest {
 
     @Test
     fun `high speed sessions cannot advertise single AF even with an older saved selection`() {
-        for (fps in listOf(120, 240)) {
+        // 100 fps records a constrained 120 fps source, where Camera2 forces continuous video AF.
+        for (fps in listOf(100, 120, 240)) {
             val camera = camera(fps)
             val focus = CameraCatalog.settingsFor(camera).first { it.id == "slow_motion.focus_mode" }
             assertEquals(listOf("Continuous AF"), focus.options)
             assertEquals("Continuous AF", CameraCatalog.currentValue(camera, focus))
+            assertEquals("100/120/240 fps capture uses continuous autofocus required by the camera.", focus.note)
         }
         for (fps in listOf(48, 60)) {
             val camera = camera(fps)
@@ -94,6 +111,62 @@ class SlowMotionSettingsTest {
             assertTrue("Single AF" in focus.options)
             assertEquals("Single AF", CameraCatalog.currentValue(camera, focus))
         }
+    }
+
+    @Test
+    fun `playback offers match capture and only rates at or below the capture rate`() {
+        val all = listOf(CameraCatalog.MATCH_CAPTURE, "23.976fps", "24fps", "25fps", "29.97fps", "30fps",
+            "48fps", "50fps", "60fps", "100fps", "120fps", "240fps")
+        val expected = mapOf(
+            24 to all.take(3),
+            30 to all.take(6),
+            48 to all.take(7),
+            60 to all.take(9),
+            100 to all.take(10),
+            240 to all,
+        )
+        for ((fps, options) in expected) {
+            val camera = camera(fps)
+            val playback = CameraCatalog.settingsFor(camera).first { it.id == "slow_motion.playback_fps" }
+            assertEquals(options, playback.options)
+            val default = if ("30fps" in options) "30fps" else CameraCatalog.MATCH_CAPTURE
+            assertEquals(default, playback.defaultValue)
+        }
+        // The 30 fps default at a 24 fps capture now reads Match capture: the same 24 fps file as before.
+        val slow = camera(24).let { it.copy(settingValues = it.settingValues + ("slow_motion.playback_fps" to "30fps")) }
+        val playback = CameraCatalog.settingsFor(slow).first { it.id == "slow_motion.playback_fps" }
+        val shown = CameraCatalog.currentValue(slow, playback)
+        assertEquals(CameraCatalog.MATCH_CAPTURE, shown)
+        assertEquals(CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, "30fps", 24),
+            CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, shown, 24))
+    }
+
+    @Test
+    fun `48 and 100 fps saves are silent so audio recording is unavailable there`() {
+        for (fps in listOf(24, 30, 48, 60, 100, 120, 240)) {
+            val camera = camera(fps).let { it.copy(settingValues = it.settingValues + ("slow_motion.audio_recording" to "On")) }
+            val audio = CameraCatalog.settingsFor(camera).first { it.id == "slow_motion.audio_recording" }
+            if (fps == 48 || fps == 100) {
+                assertEquals(listOf("Off"), audio.options)
+                assertEquals(CameraFeatureStatus.Unavailable, audio.status)
+                assertEquals("Off", CameraCatalog.currentValue(camera, audio))
+            } else {
+                assertTrue("On" in audio.options)
+                assertEquals("On", CameraCatalog.currentValue(camera, audio))
+            }
+        }
+    }
+
+    @Test
+    fun `a capability resnap keeps playback and audio choices a capture rate does not offer`() {
+        val saved = camera(48).let { it.copy(settingValues = it.settingValues + mapOf(
+            "slow_motion.playback_fps" to "50fps", "slow_motion.audio_recording" to "On")) }
+        val snapped = CameraCatalog.resnapToClippedLadders(saved)
+        assertEquals("50fps", snapped.settingValues["slow_motion.playback_fps"])
+        assertEquals("On", snapped.settingValues["slow_motion.audio_recording"])
+        val at60 = snapped.copy(settingValues = snapped.settingValues + ("slow_motion.frame_rate" to "60fps"))
+        val audio = CameraCatalog.settingsFor(at60).first { it.id == "slow_motion.audio_recording" }
+        assertEquals("On", CameraCatalog.currentValue(at60, audio))
     }
 
     @Test

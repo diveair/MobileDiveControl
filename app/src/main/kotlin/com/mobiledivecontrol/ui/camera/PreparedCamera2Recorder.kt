@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
@@ -27,8 +28,14 @@ import androidx.camera.view.PreviewView
 import java.io.File
 import java.util.concurrent.Executors
 
-/** One camera session from mode entry through Record/Pause/Resume. Only its targets change. */
-internal class PreparedCamera2Recorder(private val context: Context) {
+/**
+ * One camera session from mode entry through Record/Pause/Resume. Only its targets change.
+ * [workspace] (under noBackupFilesDir) holds each take until it moves to its destination.
+ */
+internal class PreparedCamera2Recorder(
+    private val context: Context,
+    private val workspace: String = PREPARED_RECORDINGS_DIRECTORY,
+) {
     data class Config(
         val cameraId: String,
         val size: Size,
@@ -45,14 +52,40 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         val physicalCameraId: String? = null,
         val uhdProfile: UhdCaptureProfile? = null,
         val regularUhd: Boolean = false,
+        /** Explicit Video bitrate in bit/s, already clamped to the encoder; null keeps this route's own rate. */
+        val videoBitrateBps: Int? = null,
         /** Viewfinder buffer for the UHD high-speed relay, oriented like the camera's display transform. */
         val relayViewfinder: Size = Size(1080, 1920),
+        /**
+         * Native LOG with the viewfinder stream Samsung's own camera uses, 1080p beside the
+         * encoder's stream, where the viewfinder otherwise has the recording's size (a second 4K
+         * 10-bit stream for a screen 1080 pixels high).
+         */
+        val leanNativeLog: Boolean = false,
+        /**
+         * A constrained high-speed session declared to Samsung's HAL ([SamsungSlowMotionKeys]):
+         * the keys are session parameters and go out with every request.
+         */
+        val declaredHighSpeed: Boolean = false,
+        /**
+         * The declaration also names Samsung's slow-motion shooting mode, in which the HAL runs
+         * no continuous autofocus ([SamsungSlowMotionPolicy.slowMotionShootingMode]); a lens that
+         * focuses is then focused by single runs ([focusesOnRequest]).
+         */
+        val slowMotionShootingMode: Boolean = false,
+        /**
+         * The camera honours manual exposure and white balance in this constrained session
+         * ([SamsungSlowMotionPolicy.manualControls]). Elsewhere a constrained session's camera may
+         * run both automatically, and its requests ask for nothing else.
+         */
+        val manualControls: Boolean = false,
     ) {
         val relay: Boolean get() = uhdProfile?.relay == true
         val previewSize: Size get() = when {
             relay -> relayViewfinder
             uhdProfile?.samsungSlowMotion == true -> SamsungUhdSlowMotion.previewSize
             regularUhd -> Size(1920, 1080)
+            nativeLog && leanNativeLog && size.width > 1920 -> Size(1920, 1080)
             else -> size
         }
         val constrained: Boolean get() = uhdProfile?.constrained ?: ((highSpeedFps ?: 0) >= 100)
@@ -93,6 +126,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
     private var destination: File? = null
     private var startedAt = 0L
     private var stopping = false
+    private var finalizingTake: File? = null
     private var ready = false
     private var onReady: (() -> Unit)? = null
     private var onPresented: (() -> Unit)? = null
@@ -109,6 +143,25 @@ internal class PreparedCamera2Recorder(private val context: Context) {
     private var releaseAfterStop = false
     private var deferredStop: Runnable? = null
     private var singleAfTriggered = false
+    /** The distance autofocus held when manual focus took over, in dioptres. */
+    private var lastAutofocusDiopters: Float? = null
+    /** Where the lens waits for the autofocus run that [runAutofocusFromStart] begins. */
+    private var autofocusStartDiopters: Float? = null
+    private var autofocusNearLimitRead = false
+    private var autofocusNearLimitDiopters: Float? = null
+    private val runAutofocusFromStart = object : Runnable {
+        override fun run() {
+            if (autofocusStartDiopters == null) return
+            if (stopping) { main.postDelayed(this, AUTOFOCUS_START_SETTLE_MS); return }
+            autofocusStartDiopters = null
+            if (session == null || controls.focus != null) return
+            singleAfTriggered = false
+            try { repeat(startedAt > 0L) } catch (error: Throwable) {
+                // The lens stays at the start distance; the next change of a control runs autofocus.
+                Log.w("DivePrepared", "Autofocus run refused", error)
+            }
+        }
+    }
     private var lastSlowMotionTelemetryAt = 0L
     private var nativeReadyTimeout: Runnable? = null
     var configureNativeLogRequest: ((CaptureRequest.Builder) -> Unit)? = null
@@ -117,7 +170,15 @@ internal class PreparedCamera2Recorder(private val context: Context) {
     private var hyperlapseAutoKey: CaptureRequest.Key<Int>? = null
     val ownsCamera: Boolean get() = config != null
     val isReady: Boolean get() = ready && recorder != null && !recorderPreparing && !stopping
+    /** The open session has delivered its first capture result; see CameraRuntimeController.awaitPreparedFirstFrame. */
+    val hasFirstFrame: Boolean get() = ready
     val isBusy: Boolean get() = destination != null || stopping
+
+    /** While a take records or finalizes: its workspace file and the session file it moves to. */
+    fun inFlightTake(): Pair<File, File>? {
+        val output = destination ?: return null
+        return (finalizingTake ?: preparedFile ?: return null) to output
+    }
     val elapsedDurationMs: Long get() = if (startedAt == 0L) 0L else SystemClock.elapsedRealtime() - startedAt
 
     fun copyPreview(callback: (Bitmap?) -> Unit) {
@@ -238,8 +299,11 @@ internal class PreparedCamera2Recorder(private val context: Context) {
             if (selection.constrained) {
                 val map = checkNotNull(manager.getCameraCharacteristics(selection.cameraId)
                     .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+                // Slow Motion 100 fps records the 120 fps source; Save selects its frames.
+                val sourceFps = if (selection.slowMotion)
+                    SlowMotionRecordingPolicy.sourceFrameRate(checkNotNull(selection.highSpeedFps)) else selection.highSpeedFps
                 sourceRange = map.getHighSpeedVideoFpsRangesFor(selection.size)
-                    .filter { it.lower == it.upper && it.upper == selection.highSpeedFps }
+                    .filter { it.lower == it.upper && it.upper == sourceFps }
                     .minByOrNull { it.upper }
                     ?: error("No high-speed stream for ${selection.size} at ${selection.highSpeedFps} fps")
                 previewRange = map.getHighSpeedVideoFpsRangesFor(selection.size)
@@ -281,7 +345,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                     if (token != generation) { camera.close(); return }
                     device = camera
                     try {
-                        if (selection.nativeLog) SamsungNativeLogPipeline.configureCamera(camera, selection.nativeStabilization)
+                        if (selection.nativeLog) SamsungNativeLogPipeline.configureCamera(camera, selection.nativeStabilization, selection.playbackFps)
                         if (selection.uhdProfile?.samsungSlowMotion == true) SamsungUhdSlowMotion.configureCamera(camera)
                         createSession(camera, holder, token)
                     } catch (error: Throwable) { fail(error) }
@@ -312,7 +376,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
     @Suppress("DEPRECATION")
     private fun prepareNextRecorder() {
         val selection = checkNotNull(config)
-        val file = File(context.noBackupFilesDir, "prepared-recordings/${System.nanoTime()}.mp4")
+        val file = File(context.noBackupFilesDir, "$workspace/${System.nanoTime()}.mp4")
         file.parentFile?.mkdirs()
         preparedFile = file
         recorder = createRecorder(selection, file, input, sourceRange?.upper ?: selection.playbackFps)
@@ -332,7 +396,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                         // Samsung SEM_MEDIA_RECORDER_TRACK_INFO_STARTED, once per configured track.
                         nativePendingTracks--
                         if (nativePendingTracks == 0) nativeTracksStartedAt = SystemClock.elapsedRealtime()
-                        Log.i("DivePrepared", "Native track started: $extra, pending=$nativePendingTracks")
+                        DiveLog.i("DivePrepared", "Native track started: $extra, pending=$nativePendingTracks")
                     }
                 }
             }
@@ -362,7 +426,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
             if (selection.highSpeedFps == null && !selection.nativeLog) next.setCaptureRate(selection.captureRate)
             // Capture at the sensor clock. MediaRecorder.setCaptureRate disables microphone audio.
             next.setVideoFrameRate(if (selection.highSpeedFps != null) cadence else selection.playbackFps)
-            val bitrate = if (selection.nativeLog) SamsungNativeLogPipeline.BITRATE else if (selection.slowMotion || selection.uhdProfile != null) {
+            val bitrate = if (selection.nativeLog) SamsungNativeLogPipeline.bitrate(selection.size.width, selection.size.height, selection.playbackFps) else selection.videoBitrateBps ?: if (selection.slowMotion || selection.uhdProfile != null) {
                 val mime = if (selection.codec == TimeLapseVideoCodec.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC
                     else MediaFormat.MIMETYPE_VIDEO_AVC
                 val encoderRange = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
@@ -377,6 +441,9 @@ internal class PreparedCamera2Recorder(private val context: Context) {
             } else (selection.size.width.toLong() * selection.size.height * cadence / 8)
                 .coerceIn(20_000_000L, 100_000_000L).toInt()
             next.setVideoEncodingBitRate(bitrate)
+            DiveLog.i("DivePrepared", "Recorder video bitrate: $bitrate bps (" +
+                (if (selection.videoBitrateBps != null && !selection.nativeLog) "explicit" else "route default") +
+                ") codec=${selection.codec} size=${selection.size.width}x${selection.size.height} cadence=$cadence")
             next.setInputSurface(checkNotNull(surface))
             next.setOutputFile(file.absolutePath)
             next.prepare()
@@ -392,7 +459,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         val selection = checkNotNull(config)
         val surface = checkNotNull(input)
         val fps = checkNotNull(sourceRange).upper
-        val file = File(context.noBackupFilesDir, "prepared-recordings/${System.nanoTime()}.mp4")
+        val file = File(context.noBackupFilesDir, "$workspace/${System.nanoTime()}.mp4")
         recorderPreparing = true
         finalizer.execute {
             val result = runCatching { createRecorder(selection, file, surface, fps) }
@@ -441,7 +508,11 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                     outputs, { command -> main.post(command); Unit }, callback)
                 val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                 configureNativeLogRequest?.invoke(request)
-                SamsungNativeLogPipeline.configureRequest(request, checkNotNull(config).nativeStabilization)
+                val logFps = checkNotNull(config).playbackFps
+                SamsungNativeLogPipeline.configureRequest(request, checkNotNull(config).nativeStabilization, logFps)
+                // The HAL advertises a 33.3 ms UHD floor to apps but runs 60 fps when the session
+                // asks for it; 30 fps sessions keep their parameters exactly as qualified.
+                if (logFps != 30) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(logFps, logFps))
                 configuration.setSessionParameters(request.build())
                 camera.createCaptureSession(configuration)
             } else if (Build.VERSION.SDK_INT >= 28 && (config?.physicalCameraId != null || config?.regularUhd == true)) {
@@ -476,16 +547,83 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 }
                 camera.createCaptureSession(configuration)
             }
+            else if (config?.constrained == true && config?.declaredHighSpeed == true && Build.VERSION.SDK_INT >= 28) {
+                // Session parameters are the one way to hand the HAL keys it does not list.
+                val configuration = SessionConfiguration(SessionConfiguration.SESSION_HIGH_SPEED,
+                    surfaces.map { OutputConfiguration(it) }, { command -> main.post(command); Unit }, callback)
+                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                sourceRange?.let { range ->
+                    request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                    SamsungSlowMotionKeys.write(request, range.upper, config?.slowMotionShootingMode == true)
+                }
+                configuration.setSessionParameters(request.build())
+                camera.createCaptureSession(configuration)
+            }
             else if (config?.constrained == true) camera.createConstrainedHighSpeedCaptureSession(surfaces, callback, main)
             else camera.createCaptureSession(surfaces, callback, main)
         } catch (error: Throwable) { fail(error) }
+    }
+
+    /**
+     * Autofocus here is a single run each time it is asked for: Samsung's slow-motion shooting
+     * mode on a lens that focuses, where the HAL's continuous autofocus does not move the lens.
+     * A run starts with the session, when focus returns from manual, with each take and on [refocus].
+     */
+    val focusesOnRequest: Boolean get() = config?.slowMotionShootingMode == true && !controls.fixedFocus
+
+    /** Runs autofocus once more where [focusesOnRequest]; the repeating request stays as it is. */
+    fun refocus() {
+        if (!focusesOnRequest || controls.focus != null || autofocusStartDiopters != null ||
+            session == null || stopping || !ready) return
+        singleAfTriggered = false
+        beginAutofocusStart(observedFocus)
+        try { repeat(startedAt > 0L, focusOnly = autofocusStartDiopters == null) } catch (error: Throwable) {
+            // A refused run leaves the lens where it is; the recording goes on.
+            Log.w("DivePrepared", "Autofocus run refused", error)
+        }
+    }
+
+    /**
+     * Holds the lens inside the autofocus range before a run where [lens] is at its near limit or
+     * past it. Manual focus reaches nearer than autofocus does, and a run started there measures
+     * nothing in dim light: the phone reports a lock at the near limit and the picture stays
+     * blurred, also after later runs (S25, experiment 100).
+     */
+    private fun beginAutofocusStart(lens: Float?) {
+        main.removeCallbacks(runAutofocusFromStart)
+        autofocusStartDiopters =
+            SamsungSlowMotionPolicy.autofocusStartDiopters(lens, lastAutofocusDiopters, autofocusNearLimit())
+        if (autofocusStartDiopters != null) main.postDelayed(runAutofocusFromStart, AUTOFOCUS_START_SETTLE_MS)
+    }
+
+    private fun cancelAutofocusStart() {
+        if (autofocusStartDiopters == null) return
+        main.removeCallbacks(runAutofocusFromStart)
+        autofocusStartDiopters = null
+    }
+
+    /** The nearest distance autofocus reaches, read once per session and only where a run needs it. */
+    private fun autofocusNearLimit(): Float? {
+        if (!autofocusNearLimitRead) {
+            autofocusNearLimitRead = true
+            autofocusNearLimitDiopters = config?.cameraId?.let { id ->
+                runCatching { context.getSystemService(CameraManager::class.java).getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) }.getOrNull()
+            }
+        }
+        return autofocusNearLimitDiopters
     }
 
     fun update(values: Controls) {
         focusPreview?.peakingEnabled = values.focusAssist
         focusPreview?.exposureAssistMode = values.exposureAssist
         if (values == controls) return
-        if (values.singleAf != controls.singleAf) singleAfTriggered = false
+        val focusing = focusesOnRequest
+        // Where autofocus held the lens is where its next run starts once manual focus ends.
+        if (focusing && values.focus != null && controls.focus == null) lastAutofocusDiopters = observedFocus
+        val leavesManual = focusing && values.focus == null && controls.focus != null
+        if (values.singleAf != controls.singleAf || leavesManual) singleAfTriggered = false
+        if (values.focus != null) cancelAutofocusStart() else if (leavesManual) beginAutofocusStart(controls.focus)
         controls = values
         if (session != null && !stopping) {
             try { repeat(startedAt > 0L) } catch (error: Throwable) { fail(error) }
@@ -513,8 +651,18 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         else camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
     }
 
-    private fun repeat(recording: Boolean, stopNativeRecording: Boolean = false) {
-        val serial = ++repeatingSerial
+    /** A constrained session's exposure: automatic without a metering region, manual inside the source frame. */
+    private fun constrainedExposure(exposure: ExposurePlan): ExposurePlan = when (exposure) {
+        is ExposurePlan.Auto -> ExposurePlan.Auto(exposure.evIndex, null)
+        is ExposurePlan.Manual -> sourceRange?.let { range ->
+            // Slow Motion's 100 fps records the 120 fps source: the sensor's frame bounds the shutter.
+            val period = 1_000_000_000L / range.upper
+            exposure.copy(exposureNs = exposure.exposureNs.coerceAtMost(period), frameDurationNs = period)
+        } ?: exposure
+    }
+
+    private fun repeat(recording: Boolean, stopNativeRecording: Boolean = false, focusOnly: Boolean = false) {
+        val serial = if (focusOnly) repeatingSerial else ++repeatingSerial
         val selection = checkNotNull(config)
         val currentSession = checkNotNull(session)
         val builder = recordRequest(checkNotNull(device))
@@ -543,13 +691,20 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 if (Build.VERSION.SDK_INT >= 28 && physicalFpsControl)
                     builder.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range, checkNotNull(selection.physicalCameraId))
             }
-        CameraControls.writeFocus(Camera2RequestSink(builder), controls.focus, controls.fixedFocus, controls.singleAf)
+        val singleAf = controls.singleAf || focusesOnRequest
+        val startDiopters = autofocusStartDiopters.takeIf { controls.focus == null }
+        CameraControls.writeFocus(Camera2RequestSink(builder), controls.focus ?: startDiopters, controls.fixedFocus, singleAf)
         controls.look?.let { look ->
-            // Constrained sessions own 3A and cadence. Regular sessions use the same controls as CameraX.
-            CameraControls.writeLook(Camera2RequestSink(builder), if (selection.directPreview) look.copy(
-                exposure = ExposurePlan.Auto((look.exposure as? ExposurePlan.Auto)?.evIndex, null),
-                whitePoint = WhitePointPlan.HalAuto(false), fpsRange = null,
-            ) else look)
+            // Constrained sessions own cadence, and 3A too unless their camera honours manual values.
+            // Regular sessions use the same controls as CameraX.
+            CameraControls.writeLook(Camera2RequestSink(builder), when {
+                !selection.directPreview -> look
+                selection.manualControls -> look.copy(exposure = constrainedExposure(look.exposure), fpsRange = null)
+                else -> look.copy(
+                    exposure = ExposurePlan.Auto((look.exposure as? ExposurePlan.Auto)?.evIndex, null),
+                    whitePoint = WhitePointPlan.HalAuto(false), fpsRange = null,
+                )
+            })
         }
         if (Build.VERSION.SDK_INT >= 30) builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, controls.zoom)
         else if (selection.slowMotion) {
@@ -564,6 +719,9 @@ internal class PreparedCamera2Recorder(private val context: Context) {
             }
         }
         builder.set(CaptureRequest.FLASH_MODE, if (controls.torch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
+        if (selection.declaredHighSpeed) sourceRange?.let {
+            SamsungSlowMotionKeys.write(builder, it.upper, selection.slowMotionShootingMode, controls.zoom)
+        }
         if (!selection.regularUhd || controls.look?.stabilizationMode == null)
             builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         if (selection.slowMotion) {
@@ -590,7 +748,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
 
         if (selection.nativeLog) {
             configureNativeLogRequest?.invoke(builder)
-            SamsungNativeLogPipeline.configureRequest(builder, selection.nativeStabilization)
+            SamsungNativeLogPipeline.configureRequest(builder, selection.nativeStabilization, selection.playbackFps)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(selection.playbackFps, selection.playbackFps))
         }
         if (selection.uhdProfile?.samsungSlowMotion == true) SamsungUhdSlowMotion.configureRequest(builder)
@@ -624,9 +782,9 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 if (selection.slowMotion && recording && now - lastSlowMotionTelemetryAt >= 1000) {
                     lastSlowMotionTelemetryAt = now
                     val actualZoom = if (Build.VERSION.SDK_INT >= 30) result.get(CaptureResult.CONTROL_ZOOM_RATIO) else null
-                    val physical = if (Build.VERSION.SDK_INT >= 28)
+                    val physical = if (Build.VERSION.SDK_INT >= 29)
                         result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
-                    Log.i("DiveSlowMotion", "Capture fps=${sourceRange?.upper} " +
+                    DiveLog.i("DiveSlowMotion", "Capture fps=${sourceRange?.upper} " +
                         "sensorDurationNs=${result.get(CaptureResult.SENSOR_FRAME_DURATION)} " +
                         "exposureNs=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} " +
                         "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)} " +
@@ -643,7 +801,7 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                     nativeReadyTimeout?.let(main::removeCallbacks)
                     nativeReadyTimeout = null
                     ready = true
-                    Log.i("DivePrepared", "Preview ready $config; camera session prepared before shutter")
+                    DiveLog.i("DivePrepared", "Preview ready $config; camera session prepared before shutter")
                     onReady?.invoke()
                     if (config?.directPreview == true) view?.postOnAnimation {
                         if (token == generation) onPresented?.invoke()
@@ -651,13 +809,14 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 }
             }
         }
-        if (controls.singleAf && !singleAfTriggered && controls.focus == null && !controls.fixedFocus) {
+        if (singleAf && !singleAfTriggered && controls.focus == null && startDiopters == null && !controls.fixedFocus) {
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
             if (currentSession is CameraConstrainedHighSpeedCaptureSession)
                 currentSession.captureBurst(currentSession.createHighSpeedRequestList(builder.build()), null, main)
             else currentSession.capture(builder.build(), null, main)
             singleAfTriggered = true
         }
+        if (focusOnly) return
         builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
         if (stopNativeRecording) {
             SamsungNativeLogPipeline.setRecordingStopTrigger(builder, true)
@@ -696,8 +855,13 @@ internal class PreparedCamera2Recorder(private val context: Context) {
             }
             checkNotNull(recorder).start()
             startedAt = SystemClock.elapsedRealtime()
+            // No continuous autofocus follows the subject into the take, so the take starts with a run.
+            if (focusesOnRequest) {
+                singleAfTriggered = false
+                if (autofocusStartDiopters == null && controls.focus == null) beginAutofocusStart(observedFocus)
+            }
             repeat(recording = true)
-            Log.i("DivePrepared", "Shutter: encoder attached to existing session at $startedAt")
+            DiveLog.i("DivePrepared", "Shutter: encoder attached to existing session at $startedAt")
             onStarted()
         } catch (error: Throwable) { fail(error) }
     }
@@ -724,6 +888,15 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 return
             }
         }
+        finishTake(interruption = null)
+    }
+
+    /**
+     * Ends the current take on [finalizer] and reports it exactly once. [interruption] is the error
+     * that ended a take nobody asked to stop: the caller still receives that error, but the take is
+     * finalized (stop() writes its MP4 index) and kept unless it provably holds no frames.
+     */
+    private fun finishTake(interruption: Throwable?) {
         stopping = true
         deferredStop?.let(main::removeCallbacks)
         deferredStop = null
@@ -734,12 +907,14 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         val slowMotion = config?.slowMotion == true
         val nativeLog = config?.nativeLog == true
         val completedFile = checkNotNull(preparedFile)
+        finalizingTake = completedFile
         val output = checkNotNull(destination)
         val callback = onFinalized
         // Samsung stops the recorder BEFORE removing its camera target. Stabilized frames arrive
         // late; removing the target here truncates video while audio continues (~670 ms on S24).
         // Its persistent input surface survives stop/rearm, matching Samsung's session lifecycle.
-        if (!nativeLog) try { repeat(recording = false) } catch (error: Throwable) { fail(error); return }
+        // fail()'s stopping branch closes the camera; the take still goes to the finalizer below.
+        if (!nativeLog && interruption == null) try { repeat(recording = false) } catch (error: Throwable) { fail(error) }
         recorder = null
         preparedFile = null
         finalizer.execute {
@@ -751,11 +926,16 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                 check(completedFile.renameTo(output)) { "Could not retain recording segment" }
                 encodedDuration
             }
-            completedFile.delete()
+            // Owner rule: a failed stop, validation or rename keeps any encoded take (was: delete).
+            if (result.isFailure && completedFile.exists()) retainTake(completedFile, output)
             main.post {
-                if (token != generation) { output.delete(); return@post }
+                val delivered = interruption?.let { Result.failure<Long>(it) } ?: result
+                if (finalizingTake == completedFile) finalizingTake = null
+                // release() already reset this recorder; the take still belongs to its caller.
+                if (token != generation) { callback?.invoke(delivered); return@post }
                 if (nativeLog && !releaseAfterStop) {
-                    try { repeat(recording = false, stopNativeRecording = true) } catch (error: Throwable) { fail(error); return@post }
+                    // On failure fail() closes the camera; this post still delivers the take.
+                    try { repeat(recording = false, stopNativeRecording = true) } catch (error: Throwable) { fail(error) }
                 }
                 destination = null
                 startedAt = 0L
@@ -773,8 +953,8 @@ internal class PreparedCamera2Recorder(private val context: Context) {
                         repeat(recording = false)
                     }
                 } catch (error: Throwable) { fail(error) }
-                Log.i("DivePrepared", "Pause finalized in ${SystemClock.elapsedRealtime() - pauseAt}ms; preview session retained=$ownsCamera")
-                callback?.invoke(result)
+                DiveLog.i("DivePrepared", "Pause finalized in ${SystemClock.elapsedRealtime() - pauseAt}ms; preview session retained=$ownsCamera")
+                callback?.invoke(delivered)
                 if (rearmSlowMotion && token == generation) prepareSlowMotionAfterStop(token)
             }
         }
@@ -787,6 +967,10 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         } else release()
     }
 
+    /**
+     * Shuts [finalizer] down. CameraRuntimeController never calls this: a detached controller's
+     * last take still finalizes and publishes through [finalizer].
+     */
     fun dispose() {
         release()
         finalizer.shutdown()
@@ -794,10 +978,32 @@ internal class PreparedCamera2Recorder(private val context: Context) {
 
     private fun fail(error: Throwable) {
         Log.e("DivePrepared", "Prepared recording failed", error)
+        val takeOpen = startedAt != 0L && recorder != null && preparedFile != null && destination != null
+        if (stopping || takeOpen) {
+            // Owner rule: never delete a take that ended with an error. Shut the camera down as
+            // surfaceDestroyed-while-stopping does. While stopping, the finalizer already owns the
+            // take and delivers its own validated result. An open take is finalized like a Stop
+            // and then reported with this error. Either way the caller hears exactly once.
+            releaseAfterStop = true
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            if (!stopping) finishTake(interruption = error)
+            return
+        }
         val callback = onFinalized
         val report = onError
         release()
         if (callback != null) callback(Result.failure(error)) else report?.invoke(error)
+    }
+
+    /** Owner rule: move an unfinished take to its destination unless it provably holds no frames. */
+    private fun retainTake(take: File, output: File) {
+        if (!take.holdsEncodedMedia()) {
+            take.delete()
+            return
+        }
+        output.parentFile?.mkdirs()
+        if (!take.renameTo(output)) Log.e("DivePrepared", "Could not move the interrupted take; kept at $take")
     }
 
     private fun armNativeReadyTimeout(token: Int) {
@@ -849,6 +1055,11 @@ internal class PreparedCamera2Recorder(private val context: Context) {
         observedFocus = null
         releaseAfterStop = false
         singleAfTriggered = false
+        main.removeCallbacks(runAutofocusFromStart)
+        autofocusStartDiopters = null
+        lastAutofocusDiopters = null
+        autofocusNearLimitRead = false
+        autofocusNearLimitDiopters = null
         lastSlowMotionTelemetryAt = 0L
         onReady = null
         onPresented = null
@@ -857,3 +1068,6 @@ internal class PreparedCamera2Recorder(private val context: Context) {
     }
 
 }
+
+/** How long the lens gets to reach the start of an autofocus run before the run begins. */
+private const val AUTOFOCUS_START_SETTLE_MS = 300L

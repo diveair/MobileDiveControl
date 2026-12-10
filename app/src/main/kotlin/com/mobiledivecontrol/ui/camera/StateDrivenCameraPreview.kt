@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import com.mobiledivecontrol.core.CameraState
@@ -65,12 +68,22 @@ internal class CameraPreviewHost(context: Context) : FrameLayout(context) {
     }
 }
 
+/**
+ * True when this [PreviewView.getBitmap] copy holds no frame. On a SurfaceView CameraX returns its
+ * zero-filled bitmap even after a PixelCopy error or its 100 ms timeout, while a camera frame is
+ * opaque at the centre under FILL_CENTER and FIT. Both getBitmap paths return a software ARGB_8888
+ * bitmap; the HARDWARE guard only keeps getPixel legal if that ever changes.
+ */
+private fun android.graphics.Bitmap.isBlankCopy(): Boolean =
+    width <= 0 || height <= 0 ||
+        (config != android.graphics.Bitmap.Config.HARDWARE &&
+            android.graphics.Color.alpha(getPixel(width / 2, height / 2)) == 0)
+
 @Composable
 fun StateDrivenCameraPreview(
     lifecycleOwner: LifecycleOwner,
     cameraState: CameraState,
     safetyState: SafetyState,
-    locationPrerequisitesReady: Boolean = false,
     effects: List<PlatformEffect>,
     onEffectsConsumed: () -> Unit,
     onDetectedLenses: ((List<String>) -> Unit)? = null,
@@ -81,7 +94,12 @@ fun StateDrivenCameraPreview(
     compassReadings: StateFlow<CompassReading>,
     modifier: Modifier = Modifier,
     readCameraState: (() -> CameraState)? = null,
+    /** The full live camera state when [cameraState] is the HUD's copy with the metered readout cleared. */
+    liveCameraState: State<CameraState>? = null,
 ) {
+    // The controller must see every state tick, metered readout included, exactly as before the
+    // HUD stopped rendering that field; only this host reads the live holder.
+    val liveState = liveCameraState?.value ?: cameraState
     val context = LocalContext.current
     val controller = remember(context) { CameraRuntimeController(context) }
     val coroutineScope = rememberCoroutineScope()
@@ -89,8 +107,21 @@ fun StateDrivenCameraPreview(
     var lastStablePreviewFrame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var heldTransitionFrame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var awaitingReplacementStream by remember { mutableStateOf(false) }
+    // True once the current stream has shown a real frame. CameraX reports STREAMING on a
+    // TextureView (COMPATIBLE) only after its next frame was drawn, so STREAMING sets it there.
+    // On a SurfaceView STREAMING follows the first capture result, not a shown frame, so there
+    // only onPreviewPresented sets it: STREAMING alone could store a black cover frame.
+    var previewFramePresented by remember { mutableStateOf(false) }
     var previewStreamState by remember {
         mutableStateOf(PreviewView.StreamState.IDLE)
+    }
+    // The frame currently shown as the restart cover (see the lifecycle observer below), so its
+    // own fallback, cooling and detach clear only that cover and never a graph-change cover.
+    var resumeCover by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    fun dropResumeCover() {
+        val cover = resumeCover ?: return
+        resumeCover = null
+        if (heldTransitionFrame === cover) heldTransitionFrame = null
     }
 
     val previewView = remember(context) { CameraPreviewHost(context) }
@@ -101,7 +132,7 @@ fun StateDrivenCameraPreview(
         controller.attach(
             previewView = previewView,
             lifecycleOwner = lifecycleOwner,
-            initialState = cameraState,
+            initialState = liveState,
             onReady = { ready ->
                 cameraReady = ready
             },
@@ -113,11 +144,14 @@ fun StateDrivenCameraPreview(
             onCameraCommand = onCameraCommand,
             onGraphReplacementRequired = { onContinuityFramePresented ->
                 // The controller invokes this at the exact teardown boundary, after all graph
-                // debounce/coalescing has completed. Capture the still-live TextureView now and
+                // debounce/coalescing has completed. Capture the still-live preview now and
                 // acknowledge only after Compose has submitted the covering bitmap twice.
                 awaitingReplacementStream = true
+                previewFramePresented = false
                 controller.copyPreviewForTransition { bitmap ->
-                    heldTransitionFrame = bitmap ?: lastStablePreviewFrame
+                    // A SurfaceView copy can come back zero-filled after a PixelCopy error or
+                    // timeout; a black cover is worse than the last known-good frame.
+                    heldTransitionFrame = bitmap?.takeUnless { it.isBlankCopy() } ?: lastStablePreviewFrame
                     coroutineScope.launch {
                         withFrameNanos { }
                         withFrameNanos { }
@@ -131,19 +165,83 @@ fun StateDrivenCameraPreview(
                 // frame. Waiting for an IDLE -> STREAMING edge could leave this cover up forever
                 // while the panorama mini preview continued updating from ImageAnalysis.
                 heldTransitionFrame = null
+                resumeCover = null
                 awaitingReplacementStream = false
+                previewFramePresented = true
             },
         )
 
         onDispose {
+            dropResumeCover()
             controller.detach()
+        }
+    }
+
+    // A SurfaceView viewfinder loses its Surface on every stop (screen off, Home, Recents), where
+    // the legacy TextureView kept its last image. One copy taken at pause covers the restart
+    // until the reopened camera presents. A pause without a stop never shows it. One-shot work
+    // per lifecycle event only.
+    DisposableEffect(lifecycleOwner, controller) {
+        var pauseCopy: android.graphics.Bitmap? = null
+        var copyToken = 0
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    val token = ++copyToken
+                    pauseCopy = null
+                    controller.copySurfaceViewPreviewForResume { bitmap ->
+                        if (token == copyToken) pauseCopy = bitmap?.takeUnless { it.isBlankCopy() }
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    val cover = pauseCopy
+                    pauseCopy = null
+                    copyToken++
+                    if (cover != null && heldTransitionFrame == null && !controller.cameraCooling.value &&
+                        previewView.target.implementationMode == PreviewView.ImplementationMode.PERFORMANCE
+                    ) {
+                        resumeCover = cover
+                        heldTransitionFrame = cover
+                        // The first presented frame normally lifts it. This is the same bound as
+                        // the controller's post-resume stream check.
+                        coroutineScope.launch {
+                            kotlinx.coroutines.delay(CameraRuntimeController.RESUME_STREAM_CHECK_DELAY_MS)
+                            if (resumeCover === cover) dropResumeCover()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    copyToken++
+                    pauseCopy = null
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            copyToken++
+            pauseCopy = null
+        }
+    }
+
+    LaunchedEffect(controller) {
+        androidx.compose.runtime.snapshotFlow { controller.cameraCooling.value }.collect { cooling ->
+            if (cooling) dropResumeCover()
         }
     }
 
     DisposableEffect(lifecycleOwner, presentationTarget) {
         val observer = Observer<PreviewView.StreamState> { state ->
             previewStreamState = state
-            if (state == PreviewView.StreamState.STREAMING) cameraReady = true
+            if (state == PreviewView.StreamState.STREAMING) {
+                cameraReady = true
+                if (presentationTarget.implementationMode == PreviewView.ImplementationMode.COMPATIBLE) {
+                    previewFramePresented = true
+                }
+            } else {
+                previewFramePresented = false
+            }
         }
         presentationTarget.previewStreamState.observe(lifecycleOwner, observer)
         onDispose {
@@ -151,16 +249,16 @@ fun StateDrivenCameraPreview(
         }
     }
 
-    LaunchedEffect(presentationTarget, previewStreamState, awaitingReplacementStream) {
+    LaunchedEffect(presentationTarget, previewStreamState, awaitingReplacementStream, previewFramePresented) {
         if (previewStreamState == PreviewView.StreamState.STREAMING &&
-            !awaitingReplacementStream
+            !awaitingReplacementStream && previewFramePresented
         ) {
             // Keep one known-good frame outside PreviewView's surface lifetime. CameraX destroys
             // and recreates TextureView's SurfaceTexture for several graph changes, so querying
             // PreviewView only at switch time is not a guarantee: the state can arrive after the
             // surface-release callback during rapid navigation.
             kotlinx.coroutines.delay(120L)
-            presentationTarget.bitmap?.let { lastStablePreviewFrame = it }
+            presentationTarget.bitmap?.takeUnless { it.isBlankCopy() }?.let { lastStablePreviewFrame = it }
         }
     }
 
@@ -168,9 +266,9 @@ fun StateDrivenCameraPreview(
         compassReadings.collect { controller.updateHeading(it.headingDegrees) }
     }
 
-    LaunchedEffect(cameraState, locationPrerequisitesReady) {
+    LaunchedEffect(liveState) {
         controller.applyState(
-            cameraState = cameraState,
+            cameraState = liveState,
             waterPressureKpa = safetyState.waterPressureKpa,
             atmosphericPressureKpa = safetyState.barometricPressureKpa,
             surfaceAmbientKpa = safetyState.surfaceAmbientKpa,
@@ -197,9 +295,9 @@ fun StateDrivenCameraPreview(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
-        val aspectSpec = com.mobiledivecontrol.core.CameraCatalog.settingsFor(cameraState)
+        val aspectSpec = com.mobiledivecontrol.core.CameraCatalog.settingsFor(liveState)
             .firstOrNull { it.id.endsWith(".aspect_ratio") }
-        val aspect = aspectSpec?.let { com.mobiledivecontrol.core.CameraCatalog.currentValue(cameraState, it) }
+        val aspect = aspectSpec?.let { com.mobiledivecontrol.core.CameraCatalog.currentValue(liveState, it) }
         val ratio = when (aspect) {
             "1:1" -> 1f
             "4:3" -> 4f / 3f

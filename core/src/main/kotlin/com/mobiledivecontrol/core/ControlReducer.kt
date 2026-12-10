@@ -26,6 +26,7 @@ class ControlReducer(
             currentState = currentState.copy(lastWarning = decision.note)
             notes += decision.note
         }
+        if (decision.clearWarning) currentState = currentState.copy(lastWarning = null)
 
         for (command in decision.commands) {
             val reduction = reduce(currentState, command, repeatCount)
@@ -326,12 +327,12 @@ class ControlReducer(
     }
 
     private fun reduceCamera(state: AppState, command: CameraCommand, repeatCount: Int = 0): Reduction = when (command) {
+        // The housing shutter is never a silent no-op (legacy 0c03f39). Before the first probe the
+        // controller queues the shot until the camera is ready; with no probed size it lets the
+        // capture path choose one and reports any failure through its own error path.
         CameraCommand.CapturePhoto -> when {
             state.camera.panoramaReviewAvailable -> Reduction(state = state)
             !state.permissions.camera -> warning(state, "Camera Permission: Disabled")
-            state.camera.activeMode != CameraModeId.Panorama &&
-                state.camera.capabilities?.let { it.enforceResolutionList && it.availablePhotoResolutions.isEmpty() } == true ->
-                Reduction(state = state)
             else -> Reduction(
                 state = state.copy(camera = state.camera.copy(captureCounter = state.camera.captureCounter + 1)),
                 effects = listOf(PlatformEffect.ExecuteCamera(command)),
@@ -575,7 +576,8 @@ class ControlReducer(
         CameraCommand.NavigateRight -> navigateCameraRight(state, repeatCount)
         CameraCommand.Confirm -> if (repeatCount > 0 && state.camera.focusedZone == CameraUiZone.ModeRail &&
             state.camera.railLevel == CameraRailLevel.Primary &&
-            state.camera.highlightedPrimaryIndex == CameraCatalog.IDLE_DIM_RAIL_INDEX
+            (state.camera.highlightedPrimaryIndex == CameraCatalog.IDLE_DIM_RAIL_INDEX ||
+                state.camera.highlightedPrimaryIndex == CameraCatalog.SCREEN_BRIGHTNESS_RAIL_INDEX)
         ) Reduction(state) else confirmCameraSelection(state)
         CameraCommand.Back -> backOutCameraUi(state)
         CameraCommand.OpenModeRail -> Reduction(
@@ -986,16 +988,24 @@ class ControlReducer(
 
     private fun previousDiagnosticsAction(action: DiagnosticsAction): DiagnosticsAction = when (action) {
         DiagnosticsAction.BackToCamera -> DiagnosticsAction.Export
-        DiagnosticsAction.Export -> DiagnosticsAction.BackToCamera
+        DiagnosticsAction.Logging -> DiagnosticsAction.BackToCamera
+        DiagnosticsAction.Export -> DiagnosticsAction.Logging
     }
 
     private fun nextDiagnosticsAction(action: DiagnosticsAction): DiagnosticsAction = when (action) {
-        DiagnosticsAction.BackToCamera -> DiagnosticsAction.Export
+        DiagnosticsAction.BackToCamera -> DiagnosticsAction.Logging
+        DiagnosticsAction.Logging -> DiagnosticsAction.Export
         DiagnosticsAction.Export -> DiagnosticsAction.BackToCamera
     }
 
     private fun activateDiagnosticsAction(state: AppState, action: DiagnosticsAction): Reduction = when (action) {
         DiagnosticsAction.BackToCamera -> reduceSystem(state, SystemCommand.SwitchToCameraMode)
+        DiagnosticsAction.Logging -> {
+            val camera = state.camera
+            val values = if (CameraCatalog.loggingEnabled(camera)) camera.settingValues + (CameraCatalog.LOGGING_KEY to "Off")
+                else camera.settingValues - CameraCatalog.LOGGING_KEY
+            Reduction(state.copy(camera = camera.copy(settingValues = values), diagnosticsAction = DiagnosticsAction.Logging))
+        }
         DiagnosticsAction.Export -> reduceSystem(state, SystemCommand.ExportDiagnostics)
     }
 
@@ -1053,9 +1063,8 @@ class ControlReducer(
         if (assigned != null) {
             return adjustSetting(state, assigned, focusAwareStep(camera, assigned, step), repeatCount)
         }
-        val maxZoom = camera.capabilities?.zoomMaxRatio ?: 8.0
-        val zoom = (camera.zoomFactor + step * 0.1).coerceIn(minimumZoom(camera), maxZoom)
-        return reduceCamera(state, CameraCommand.SetZoom(zoom))
+        // SetZoom keeps the value inside the camera's range.
+        return reduceCamera(state, CameraCommand.SetZoom(camera.zoomFactor + step * 0.1))
     }
 
     /** Both housing axes traverse the three completed-panorama actions as one circular rail. */
@@ -1449,6 +1458,10 @@ class ControlReducer(
     private fun activatePrimaryRailEntry(state: AppState): Reduction {
         val camera = state.camera
         val entry = camera.primaryHighlightedEntry
+        if (entry.action == CameraRailAction.ScreenBrightness) {
+            val values = camera.settingValues + (CameraCatalog.SCREEN_BRIGHTNESS_KEY to CameraCatalog.nextScreenBrightness(camera))
+            return Reduction(state.copy(camera = camera.copy(settingValues = values)))
+        }
         if (entry.action == CameraRailAction.IdleScreenDim) {
             val values = if (camera.idleScreenDimEnabled) camera.settingValues - CameraCatalog.IDLE_DIM_KEY
                 else camera.settingValues + (CameraCatalog.IDLE_DIM_KEY to "1 min")
@@ -1537,7 +1550,7 @@ class ControlReducer(
             state.camera.focusedZone == CameraUiZone.ModeRail && state.camera.railLevel == CameraRailLevel.Primary
         val visibleShutOff = index == CameraCatalog.SHUT_OFF_RAIL_INDEX &&
             state.camera.focusedZone == CameraUiZone.ModeRail && state.camera.railLevel == CameraRailLevel.Primary
-        val visibleIdleDim = index == CameraCatalog.IDLE_DIM_RAIL_INDEX &&
+        val visibleIdleDim = (index == CameraCatalog.IDLE_DIM_RAIL_INDEX || index == CameraCatalog.SCREEN_BRIGHTNESS_RAIL_INDEX) &&
             state.camera.focusedZone == CameraUiZone.ModeRail && state.camera.railLevel == CameraRailLevel.Primary
         if (index !in CameraCatalog.primaryRailEntries.indices && !visibleVacuum && !visibleShutOff && !visibleIdleDim &&
             !(index == CameraCatalog.SAFETY_STOP_RAIL_INDEX && state.diveProfile.stopActive)) return Reduction(state = state)
@@ -1598,7 +1611,16 @@ class ControlReducer(
             sliderEditTarget = SliderEditTarget.Value,
             showMoreSettings = false,
         )
-        return Reduction(state = state.copy(camera = nextCamera, lastWarning = null))
+        // The camera opens a mode's lens at that lens's own ratio and keeps the zoom in use only
+        // when the lens is unchanged (it counts a mode without a lens choice as the main lens);
+        // the wheel's value follows the same rule.
+        val lens = CameraCatalog.selectedLens(nextCamera)
+        val kept = lens == null || lens == (CameraCatalog.selectedLens(state.camera) ?: "1x")
+        // A kept zoom rises to the lens's own ratio where the mode opens at 100 fps or more.
+        val floor = if (kept && CameraCatalog.recordsHighSpeed(nextCamera)) CameraCatalog.minimumZoom(nextCamera) else 0.0
+        val opened = if (!kept) nextCamera.copy(zoomFactor = CameraCatalog.lensZoomFactor(lens))
+            else if (nextCamera.zoomFactor < floor) nextCamera.copy(zoomFactor = floor) else nextCamera
+        return Reduction(state = state.copy(camera = opened, lastWarning = null))
     }
 
     private fun moveSettingsCursor(state: AppState, delta: Int): Reduction {
@@ -1854,13 +1876,32 @@ class ControlReducer(
     }
 
     /** [adjustSelectedSetting] with the spec chosen by the caller — the wheel resolves its own. */
-    private fun adjustSetting(state: AppState, spec: CameraSettingSpec, step: Int, repeatCount: Int = 0): Reduction {
-        if (spec.status == CameraFeatureStatus.Unavailable) {
-            val reason = spec.note?.takeIf(String::isNotBlank) ?: "No working camera pipeline is available."
-            return warning(state, "${spec.label} is unavailable — $reason")
-        }
+    private fun adjustSetting(state: AppState, chip: CameraSettingSpec, step: Int, repeatCount: Int = 0): Reduction {
+        val reduction = stepSetting(state, chip, step, repeatCount)
+        val note = state.lastWarning ?: return reduction
+        // A note that a setting is unavailable described the pipeline this frame rate or size change left.
+        val left = reduction.state.lastWarning === note && UNAVAILABLE_NOTE in note &&
+            (chip.id.endsWith(".frame_rate") || chip.id.endsWith(".resolution")) &&
+            reduction.state.camera.settingValues[chip.id] != state.camera.settingValues[chip.id]
+        return if (left) reduction.copy(state = reduction.state.copy(lastWarning = null)) else reduction
+    }
+
+    private fun stepSetting(state: AppState, chip: CameraSettingSpec, step: Int, repeatCount: Int): Reduction {
+        // A bar chip carries its mode's own entry; at a high-speed rate the catalog's entry decides,
+        // and white balance steps through the values that session offers.
+        val entry = if (chip.status == CameraFeatureStatus.Unavailable) chip else highSpeedEntry(state.camera, chip)
+        if (entry != null && entry.status == CameraFeatureStatus.Unavailable) return unavailable(state, entry)
+        val spec = if (entry != null && chip.id.endsWith(".white_balance")) entry else chip
         if (state.camera.recording && spec.id.endsWith(".frame_rate")) {
             val warning = "Stop recording before changing frame rate."
+            return Reduction(
+                state = state.copy(lastWarning = warning),
+                notes = listOf(warning),
+            )
+        }
+        // The encoder target is fixed for the whole take, pauses included.
+        if ((state.camera.recording || state.camera.recordingPaused) && spec.id.endsWith(".video_bitrate")) {
+            val warning = "Stop recording before changing video bitrate."
             return Reduction(
                 state = state.copy(lastWarning = warning),
                 notes = listOf(warning),
@@ -1923,6 +1964,7 @@ class ControlReducer(
             }
             val assistSpec = focusAssistSpec(preparedCamera, spec)
                 ?: return Reduction(state = preparedState, effects = manualFocusPreparation.effects)
+            withheldChip(preparedCamera, assistSpec)?.let { return unavailable(state, it) }
             val currentValue = preparedCamera.settingValues[assistSpec.id] ?: assistSpec.defaultValue
             val nextValue = advanceOption(
                 currentValue = currentValue,
@@ -2292,11 +2334,7 @@ class ControlReducer(
         }
     }
 
-    private fun minimumZoom(camera: CameraState): Double {
-        val lens = CameraCatalog.settingsFor(camera).firstOrNull { it.id.endsWith(".lens") }
-            ?.let { CameraCatalog.currentValue(camera, it) }
-        return if (lens != "front" && "0.6x" in camera.detectedLenses) 0.6 else 1.0
-    }
+    private fun minimumZoom(camera: CameraState): Double = CameraCatalog.minimumZoom(camera)
 
     private fun proFocusNeedsMainLens(camera: CameraState): Boolean = when (camera.activeMode) {
         CameraModeId.ExpertRaw -> camera.settingValues["expert.lens"] == "0.6x"
@@ -2330,6 +2368,11 @@ class ControlReducer(
 
     private fun applySettingValue(camera: CameraState, settingId: String, value: String): CameraState {
         val prefix = settingId.substringBeforeLast('.', "")
+        val frameRateId = "$prefix.frame_rate"
+        val currentRate = camera.settingValues[frameRateId]
+        val currentFps = CameraCatalog.captureFrameRateFps(currentRate)
+        // Only the frame-rate control leaves a high-speed rate: what such a session cannot carry is refused.
+        if (currentFps != null && currentFps >= HIGH_SPEED_FPS_MIN && withheldAtHighSpeed(camera, settingId, value)) return camera
         var updatedValues = camera.settingValues + (settingId to value)
         if (settingId.endsWith(".lens") && value == "front") {
             updatedValues = updatedValues + ("$prefix.log" to "Off") +
@@ -2354,7 +2397,6 @@ class ControlReducer(
             "expert.virtual_aperture" -> value != "F16.0"
             "expert.nd_filter" -> value != "Off"
             "expert.astrophotography" -> value != "Off"
-            "expert.sky_guide" -> value == "On"
             "expert.astro_portrait" -> value == "On"
             "expert.multi_exposure" -> value == "On"
             else -> false
@@ -2392,10 +2434,6 @@ class ControlReducer(
                     ("expert.astrophotography" to "Off") +
                     ("expert.astro_portrait" to "Off")
             }
-            settingId == "expert.sky_guide" && value == "On" &&
-                updatedValues["expert.astrophotography"] == "Off" -> {
-                updatedValues = updatedValues + ("expert.astrophotography" to "4 min")
-            }
             settingId == "expert.ocean_capture_interval" && value != "Off" -> {
                 updatedValues = updatedValues + ("expert.ocean_mode" to "On")
             }
@@ -2403,9 +2441,9 @@ class ControlReducer(
                 updatedValues = updatedValues + ("pro.megapixels" to "12MP")
             }
         }
-        var selectedFps = CameraCatalog.captureFrameRateFps(
-            updatedValues["$prefix.frame_rate"],
-        )
+        var selectedFps = updatedValues[frameRateId].let { rate ->
+            if (rate === currentRate) currentFps else CameraCatalog.captureFrameRateFps(rate)
+        }
         if (settingId.endsWith(".resolution")) {
             val compatibleRates = (CameraCatalog.s24CaptureRates(camera.activeMode, camera.capabilities)
                 ?: camera.capabilities?.videoFrameRatesByResolution)?.get(value)
@@ -2424,20 +2462,28 @@ class ControlReducer(
         }
         val highSpeedSelected = selectedFps != null && selectedFps >= HIGH_SPEED_FPS_MIN
         if ((settingId.endsWith(".frame_rate") || settingId.endsWith(".resolution")) && highSpeedSelected) {
-            // Android constrained-high-speed sessions force AE/AWB/AF automation and cannot
-            // carry CameraEffect or stabilization use cases. Persist the state the session can
-            // really honour; leaving manual labels visible here would be a dead-control lie.
+            // Android constrained-high-speed sessions cannot carry CameraEffect or stabilization
+            // use cases, and their camera may force AE/AWB/AF automation. Persist the state the
+            // session can really honour; leaving other labels visible here would be a dead-control
+            // lie. Manual exposure, focus and white balance stay where the phone honours them.
             updatedValues = updatedValues +
                 ("$prefix.log" to "Off") +
                 ("$prefix.hdr" to "Off") +
                 ("$prefix.video_stabilization" to "Off") +
                 ("$prefix.super_steady" to "Off") +
+                ("$prefix.focus_peaking" to "Off") +
+                ("$prefix.exposure_display" to "Off")
+            // Direct UHD carries none of them at any rate, and no such session has the analysis
+            // frames Auto Underwater steers by.
+            val manual = camera.capabilities?.highSpeedManualControls == true && CameraCatalog.highSpeedWithheld(
+                camera.copy(settingValues = updatedValues), "$prefix.white_balance") == null
+            if (!manual) updatedValues = updatedValues +
                 ("$prefix.iso" to "Auto") +
                 ("$prefix.shutter_speed" to "Auto") +
                 ("$prefix.manual_focus" to "AF") +
-                ("$prefix.white_balance" to CameraCatalog.WB_AUTO_CONTINUOUS) +
-                ("$prefix.focus_peaking" to "Off") +
-                ("$prefix.exposure_display" to "Off")
+                ("$prefix.white_balance" to CameraCatalog.WB_AUTO_CONTINUOUS)
+            else if (updatedValues["$prefix.white_balance"] == CameraCatalog.WB_AUTO_UNDERWATER) updatedValues = updatedValues +
+                ("$prefix.white_balance" to CameraCatalog.WB_AUTO_CONTINUOUS)
         } else if (settingId.endsWith(".log") && value == "On") {
             updatedValues = updatedValues +
                 (prefix + ".hdr" to "Off") +
@@ -2451,32 +2497,21 @@ class ControlReducer(
         ) {
             updatedValues = updatedValues + (prefix + ".log" to "Off")
         }
-        val incompatibleWithHighSpeed = when {
-            settingId.endsWith(".log") && value == "On" -> true
-            settingId.endsWith(".hdr") && value == "On" -> true
-            settingId.endsWith(".video_stabilization") && value != "Off" -> true
-            settingId.endsWith(".super_steady") && value == "On" -> true
-            settingId.endsWith(".iso") && value != "Auto" -> true
-            settingId.endsWith(".shutter_speed") && value != "Auto" -> true
-            settingId.endsWith(".manual_focus") && value != "AF" -> true
-            settingId.endsWith(".white_balance") &&
-                value != CameraCatalog.WB_AUTO_CONTINUOUS && value != "Auto" -> true
-            settingId.endsWith(".focus_peaking") && value == "On" -> true
-            settingId.endsWith(".exposure_display") && value != "Off" -> true
-            else -> false
-        }
-        if (settingId == "$prefix.frame_rate" && selectedFps != 30 && updatedValues["$prefix.log"] == "On") {
+        val nativeLogRates = camera.capabilities?.nativeLogFrameRates ?: setOf(30)
+        if (settingId == "$prefix.frame_rate" && selectedFps !in nativeLogRates && updatedValues["$prefix.log"] == "On") {
             updatedValues = updatedValues + ("$prefix.log" to "Off")
         }
         if (settingId == "$prefix.log" && value == "On" && prefix in setOf("video", "pro_video")) {
-            updatedValues = updatedValues + ("$prefix.frame_rate" to "30fps")
-        } else if (incompatibleWithHighSpeed && highSpeedSelected) {
-            updatedValues = updatedValues +
-                ("$prefix.frame_rate" to preferredNormalFrameRate(camera, prefix))
+            // Keep a capture rate native LOG is qualified for on this phone; otherwise 30 fps.
+            val logFps = selectedFps?.takeIf { it in nativeLogRates && it < HIGH_SPEED_FPS_MIN } ?: 30
+            updatedValues = updatedValues + ("$prefix.frame_rate" to "${logFps}fps")
         }
         if (prefix in setOf("video", "pro_video", "slow_motion") &&
             (settingId == "$prefix.frame_rate" || updatedValues["$prefix.frame_rate"] != camera.settingValues["$prefix.frame_rate"])) {
-            updatedValues = updatedValues + ("$prefix.playback_fps" to CameraCatalog.MATCH_CAPTURE)
+            // A new capture rate restores the mode's own playback default: Match capture in
+            // Video and Pro Video, Slow Motion's 30 fps.
+            updatedValues = updatedValues + ("$prefix.playback_fps" to
+                (CameraCatalog.defaultSettingValues["$prefix.playback_fps"] ?: CameraCatalog.MATCH_CAPTURE))
         }
         if (prefix == "video" && updatedValues["video.resolution"] == "QHD" && updatedValues["video.super_steady"] != "On") {
             updatedValues = updatedValues + ("video.resolution" to "FHD")
@@ -2494,28 +2529,52 @@ class ControlReducer(
             camera.copy(settingValues = updatedValues)
         }
         return if (settingId.endsWith(".frame_rate") || settingId.endsWith(".resolution")) {
-            demoteShutterToFramePeriod(next, "$prefix.frame_rate")
+            val demoted = demoteShutterToFramePeriod(next, frameRateId)
+            // A session of 100 fps or more opens at its lens's own ratio or above: the zoom follows it there.
+            val floor = if (highSpeedSelected) minimumZoom(demoted) else 0.0
+            if (demoted.zoomFactor < floor) demoted.copy(zoomFactor = floor) else demoted
         } else {
             next
         }
     }
 
-    private fun preferredNormalFrameRate(camera: CameraState, prefix: String): String {
-        val capabilities = camera.capabilities
-        val resolution = camera.settingValues["$prefix.resolution"]
-        val modeRates = CameraCatalog.s24CaptureRates(camera.activeMode, capabilities)
-        if (modeRates != null) {
-            val rates = modeRates[resolution].orEmpty()
-            val current = CameraCatalog.captureFrameRateFps(camera.settingValues["$prefix.frame_rate"])
-            val preferred = rates.lastOrNull { it < HIGH_SPEED_FPS_MIN } ?: current?.takeIf { it in rates } ?: rates.firstOrNull()
-            return preferred?.let { "${it}fps" } ?: camera.settingValues["$prefix.frame_rate"].orEmpty()
+    /**
+     * True for a value that would take [settingId] off automatic while the catalog withholds the
+     * setting. Call with a rate of 100 fps or more selected: only the frame-rate control leaves
+     * such a rate, so the setting keeps its value instead.
+     */
+    private fun withheldAtHighSpeed(camera: CameraState, settingId: String, value: String): Boolean {
+        val leavesAutomatic = when {
+            settingId.endsWith(".log") || settingId.endsWith(".hdr") || settingId.endsWith(".super_steady") ||
+                settingId.endsWith(".focus_peaking") -> value == "On"
+            settingId.endsWith(".video_stabilization") || settingId.endsWith(".exposure_display") -> value != "Off"
+            settingId.endsWith(".iso") || settingId.endsWith(".shutter_speed") -> value != "Auto"
+            settingId.endsWith(".manual_focus") -> value != "AF"
+            settingId.endsWith(".filters") -> value != "Off"
+            settingId.endsWith(".white_balance") -> value != CameraCatalog.WB_AUTO_CONTINUOUS && value != "Auto"
+            else -> false
         }
-        val rates = capabilities?.videoFrameRatesByResolution
-            ?.get(resolution)
-            ?.takeIf { it.isNotEmpty() }
-            ?: capabilities?.availableVideoFrameRates.orEmpty()
-        val normal = rates.filter { it in 1 until HIGH_SPEED_FPS_MIN }.maxOrNull() ?: 30
-        return "${normal}fps"
+        if (!leavesAutomatic) return false
+        val entry = CameraCatalog.highSpeedEntry(camera, settingId) ?: return false
+        // Where white balance stays settable, the session still has no frames for Auto Underwater.
+        return entry.status == CameraFeatureStatus.Unavailable ||
+            (value == CameraCatalog.WB_AUTO_UNDERWATER && value !in entry.options)
+    }
+
+    /**
+     * The catalog's entry for a bar chip that a rate of 100 fps or more withholds, else null. A
+     * chip carries its mode's own entry, so the catalog's is looked up, and only at such a rate.
+     */
+    private fun withheldChip(camera: CameraState, spec: CameraSettingSpec): CameraSettingSpec? =
+        highSpeedEntry(camera, spec)?.takeIf { it.status == CameraFeatureStatus.Unavailable }
+
+    /** The catalog's entry for a bar chip a rate of 100 fps or more can change, else null; only at such a rate. */
+    private fun highSpeedEntry(camera: CameraState, spec: CameraSettingSpec): CameraSettingSpec? =
+        CameraCatalog.highSpeedEntry(camera, spec.id)?.takeIf { HIGH_SPEED_WITHHELD.any(spec.id::endsWith) }
+
+    private fun unavailable(state: AppState, withheld: CameraSettingSpec): Reduction {
+        val reason = withheld.note?.takeIf(String::isNotBlank) ?: "No working camera pipeline is available."
+        return warning(state, "${withheld.label}$UNAVAILABLE_NOTE$reason")
     }
 
     /**
@@ -2567,6 +2626,11 @@ class ControlReducer(
 
     internal companion object {
         const val HIGH_SPEED_FPS_MIN = 100
+        /** Joins a setting's name to the reason it cannot be changed. */
+        private const val UNAVAILABLE_NOTE = " is unavailable — "
+        /** The settings a rate of 100 fps or more may withhold. */
+        private val HIGH_SPEED_WITHHELD = listOf(".log", ".hdr", ".super_steady", ".focus_peaking",
+            ".video_stabilization", ".exposure_display", ".iso", ".shutter_speed", ".manual_focus", ".white_balance", ".filters")
         const val ALBUM_GRID_COLUMNS = GALLERY_ALBUM_COLUMNS
         const val MEDIA_GRID_COLUMNS = GALLERY_MEDIA_COLUMNS
         const val MAX_RENAME_LENGTH = 96

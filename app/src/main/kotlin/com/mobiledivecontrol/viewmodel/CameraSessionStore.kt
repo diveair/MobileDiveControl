@@ -181,6 +181,20 @@ internal fun migrateLegacyPanoramaDynamicRange(values: Map<String, String>): Map
         ("panorama.hdr_log" to selected)
 }
 
+/**
+ * Restores Slow Motion's legacy output once. Builds that added its Playback FPS and audio
+ * controls persisted their defaults, Match capture (a real-time file) and audio On; the legacy
+ * app always saved a silent 30 fps slow-motion clip. Other modes' values are untouched.
+ */
+internal fun migrateSlowMotionPlaybackDefaults(values: Map<String, String>): Map<String, String> {
+    val result = values.toMutableMap()
+    if (values["slow_motion.playback_fps"] == CameraCatalog.MATCH_CAPTURE) {
+        result["slow_motion.playback_fps"] = CameraCatalog.SLOW_MOTION_PLAYBACK_DEFAULT
+    }
+    if (values["slow_motion.audio_recording"] == "On") result["slow_motion.audio_recording"] = "Off"
+    return result
+}
+
 /** Split the old combined dial before merging default values from the new catalog. */
 internal fun migrateVideoFrameRates(saved: Map<String, String>): Map<String, String> {
     val legacy = saved["pro_video.frame_rate"]?.takeIf { '/' in it } ?: return saved
@@ -212,8 +226,10 @@ class CameraSessionStore(context: Context) {
         val settingValues = removeLegacyPanoramaControls(
             migrateLegacyPanoramaDynamicRange(
                 migrateLegacyAssistDefaults(
-                    normalizeRestoredSettingValues(
-                        initialSettingValues + savedSettingValues,
+                    migrateSlowMotionDefaults(
+                        normalizeRestoredSettingValues(
+                            initialSettingValues + savedSettingValues,
+                        ),
                     ),
                 ),
             ),
@@ -331,6 +347,13 @@ class CameraSessionStore(context: Context) {
         return result
     }
 
+    /** Runs once per installation; later explicit choices persist normally. */
+    private fun migrateSlowMotionDefaults(values: Map<String, String>): Map<String, String> {
+        if (preferences.getBoolean(KEY_SLOW_MOTION_DEFAULTS_MIGRATED, false)) return values
+        preferences.edit().putBoolean(KEY_SLOW_MOTION_DEFAULTS_MIGRATED, true).apply()
+        return migrateSlowMotionPlaybackDefaults(values)
+    }
+
     /** Samsung Panorama always auto-detects direction and always shows its capture guide. */
     private fun removeLegacyPanoramaControls(values: Map<String, String>): Map<String, String> {
         if (!preferences.getBoolean(KEY_PANORAMA_DIRECTION_MIGRATED, false)) {
@@ -348,5 +371,6 @@ class CameraSessionStore(context: Context) {
         const val KEY_DETECTED_LENSES = "detected_lenses"
         const val KEY_ASSIST_DEFAULTS_MIGRATED = "assist_defaults_migrated_v2"
         const val KEY_PANORAMA_DIRECTION_MIGRATED = "panorama_direction_migrated_v1"
+        const val KEY_SLOW_MOTION_DEFAULTS_MIGRATED = "slow_motion_playback_defaults_migrated_v1"
     }
 }

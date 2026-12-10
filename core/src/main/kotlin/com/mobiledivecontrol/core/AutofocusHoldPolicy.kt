@@ -21,6 +21,18 @@ object AutofocusHoldPolicy {
     const val STATIC_REFOCUS_DETECTION_BUDGET_MS =
         HOLD_MONITOR_GRACE_MS + HOLD_MONITOR_INTERVAL_MS * SHARPNESS_RELEASE_SAMPLES
 
+    /** Stillness after a movement before a still frame's focus may be held. */
+    const val STILL_MOTION_SETTLE_MS = 320L
+
+    /**
+     * The same wait while filming. A pan dips below the motion threshold many times a second;
+     * holding after 320 ms locked focus in the middle of pans, so the lens stopped and then
+     * jumped to catch up. A second and a half of real stillness is a camera at rest.
+     */
+    const val VIDEO_MOTION_SETTLE_MS = 1_500L
+
+    fun motionSettleMs(video: Boolean): Long = if (video) VIDEO_MOTION_SETTLE_MS else STILL_MOTION_SETTLE_MS
+
     fun isIntentionalCameraMotion(x: Float, y: Float, z: Float): Boolean {
         val speedSquared = (x * x + y * y + z * z).toDouble()
         return speedSquared >= MOTION_THRESHOLD_RADIANS_PER_SECOND * MOTION_THRESHOLD_RADIANS_PER_SECOND

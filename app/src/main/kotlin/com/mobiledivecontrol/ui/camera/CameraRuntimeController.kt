@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.content.Intent
 import android.Manifest
@@ -14,9 +15,6 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.media.CamcorderProfile
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -35,6 +33,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -64,6 +63,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.DiveRecorderEncoder
 import androidx.camera.video.GroupableFeatures
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -103,6 +103,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -158,6 +159,16 @@ internal enum class StillCaptureOutput {
     UltraHdrJpeg,
 }
 
+/**
+ * A model's photo size-class table bounds what is offered, but it must never leave a lens that
+ * has native stills with nothing to shoot: then its largest native size stays (legacy behaviour).
+ */
+internal fun <T> photoClassesWithinProfile(
+    classes: Map<String, T>,
+    largest: Pair<String, T>,
+    allowed: (String) -> Boolean,
+): Map<String, T> = classes.filterKeys(allowed).ifEmpty { mapOf(largest) }
+
 internal fun stillCaptureOutput(value: String?): StillCaptureOutput = when (value) {
     "RAW" -> StillCaptureOutput.Raw
     "RAW + JPEG" -> StillCaptureOutput.RawJpeg
@@ -199,11 +210,40 @@ internal fun livePreviewCaptureOutput(
 internal fun requiresDetachedStillCapture(requested: StillCaptureOutput): Boolean =
     requested != StillCaptureOutput.Jpeg
 
-internal fun shouldReleaseFailedAfLock(state: Int?, timedOut: Boolean): Boolean = when (state) {
-    CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> true
-    null, CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED, CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED -> false
-    else -> timedOut
+/**
+ * Whether a CameraX graph keeps the GL preview effect. Modes with a live Focus Assist or
+ * Exposure display setting keep it so toggling an assist stays an instant uniform flip, and
+ * Portrait/Portrait Video draw their shader through it. A SurfaceView keeps it in every mode:
+ * the display hardware does not scan out the camera's rotated YUV buffer, so SurfaceFlinger would
+ * composite a directly fed SurfaceView on the GPU every frame, while the effect's upright RGBA
+ * output is scanned out as is (on the S25 that costs less CPU and GPU in every direct mode). On a
+ * TextureView, Food, Night, Panorama and Video up to 30 fps expose no live shader control, so the
+ * effect would only copy every frame: they feed PreviewView directly. Video above 30 fps keeps
+ * it everywhere, because it presents the viewfinder at half rate while thermally Reduced.
+ */
+internal fun previewShaderRequired(
+    mode: CameraModeId,
+    exposesAssistSetting: Boolean,
+    captureFps: Int,
+    surfaceViewPreview: Boolean,
+): Boolean = surfaceViewPreview || when (mode) {
+    CameraModeId.Food, CameraModeId.Night, CameraModeId.Panorama -> exposesAssistSetting
+    CameraModeId.Video -> exposesAssistSetting || captureFps > 30
+    else -> true
 }
+
+/**
+ * A one-shot AF_TRIGGER_START ends in FOCUSED_LOCKED or NOT_FOCUSED_LOCKED, and both hold the
+ * lens (the 0c03f39 contract). The S25 answers START from PASSIVE_FOCUSED with
+ * NOT_FOCUSED_LOCKED, so treating that state as a failed lock released it and focus never held.
+ */
+internal fun afLockConfirmedByHal(state: Int?): Boolean =
+    state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+        state == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+
+/** START is due once CAF reports a settled plane, or when the settle window times out in any AF state. */
+internal fun afLockStartDue(state: Int?, settleTimedOut: Boolean): Boolean =
+    settleTimedOut || state == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED
 
 /**
  * Samsung's runningPhysicalId vendor result is an internal sensor identifier (for example 58),
@@ -278,6 +318,14 @@ internal data class CameraGraphKey(
 )
 
 /**
+ * True only for CameraX's deterministic stream-combination rejection, which a later bind of the
+ * same use-case shape will hit again. Transient, HDR-merge and physical-camera failures are not
+ * memoized so they keep retrying the full graph.
+ */
+internal fun isDeterministicStreamCombinationRejection(message: String?): Boolean =
+    message?.contains("No supported surface combination") == true
+
+/**
  * Modes sharing the same use-case topology do not need to tear down a healthy camera session.
  * Their exposure, focus and colour choices are repeating requests applied by [applySessionState].
  */
@@ -346,8 +394,23 @@ internal fun shouldRebuildProviderAtGraphReleaseFallback(
     cameraReleaseConfirmed: Boolean,
 ): Boolean = releasedCameraId != null && !cameraReleaseConfirmed
 
+/**
+ * One process-wide looper thread for every CameraX [Recorder] and its [VideoRecordEvent]s.
+ * Recorder configures its MediaCodecs on this executor; MediaCodec.setCallback() without a
+ * Handler delivers to the configuring thread's Looper, else the main Looper, so a looper-backed
+ * executor keeps ~150 codec callbacks/s and the per-frame Status events off the main thread.
+ * Created lazily and never quit: a bound Recorder may outlive any one controller.
+ */
+private val cameraXRecorderExecutor: Executor by lazy {
+    val handler = Handler(HandlerThread("CameraX-Recorder").apply { start() }.looper)
+    Executor { handler.post(it) }
+}
+
 internal const val CAMERA_GRAPH_POST_PRESENT_SETTLE_MS = 100L
 internal const val CAMERA_GRAPH_REQUEST_DEBOUNCE_MS = 120L
+/** Longest wait for a prepared session's first frame before it may be closed anyway. */
+internal const val PREPARED_FIRST_FRAME_WAIT_MS = 2_000L
+internal const val UHD_HIGH_RATE_HEVC_AUTO_BITRATE_BPS = 120_000_000
 
 internal fun canReuseCameraDevice(releasedId: String?, requestedId: String?, previewDisconnected: Boolean): Boolean =
     previewDisconnected && releasedId != null && releasedId == requestedId
@@ -403,8 +466,6 @@ class CameraRuntimeController(
         private val TORCH_VALUES = setOf("On", "Torch")
         /** Cinematic auto exposure keeps noise civil: ISO stops here, then the shutter opens. */
         private const val CINEMATIC_ISO_CEILING = 3200
-        /** Native LOG records at a fixed 30 fps; manual exposure pins one frame period. */
-        private const val NATIVE_LOG_FRAME_PERIOD_NS = 33_333_333L
         private const val HIGH_SPEED_FPS_MIN = 100
         private const val METADATA_SIDECAR_RELATIVE_PATH =
             "Download/Mobile Dive Control/Metadata/"
@@ -414,10 +475,36 @@ class CameraRuntimeController(
             Triple(Quality.FHD, "FHD", GroupableFeatures.FHD_RECORDING),
             Triple(Quality.UHD, "UHD 4K", GroupableFeatures.UHD_RECORDING),
         )
-        private const val RESUME_STREAM_CHECK_DELAY_MS = 2_500L
+        /** Also bounds the viewfinder's resume cover, which normally lifts on the first frame. */
+        internal const val RESUME_STREAM_CHECK_DELAY_MS = 2_500L
         private const val RESUME_STREAM_RETRY_MS = 500L
         private const val PREVIEW_HEARTBEAT_FRESH_MS = 2_000L
         private const val MAX_PREVIEW_RECOVERY_ATTEMPTS = 1
+        /** A direct-HDR take with no encoded frame and no live preview frame this long after start has stalled. */
+        private const val DIRECT_HDR_FIRST_FRAME_DEADLINE_MS = 3_000L
+        /** Lab build only until the owner approves the direct HDR route for the regular app. */
+        private val DIRECT_HDR_ALLOWED = com.mobiledivecontrol.BuildConfig.BUILD_TYPE == "depthLab"
+        /** The one phone family whose 16:9 HLG video is measured safe without CameraX's node. */
+        private val DIRECT_HDR_DEVICE = DIRECT_HDR_ALLOWED && SamsungRecordingKeys.available &&
+            Build.MODEL.startsWith("SM-S931", ignoreCase = true)
+        /**
+         * The same lab build and phone family: an uncropped 16:9 SDR video at 60 fps with
+         * stabilization off declares its rate to Samsung's HAL too, the one SDR setting where that
+         * was measured. It costs what the HLG declaration costs: one more stream configuration
+         * when the camera starts (56 ms there).
+         */
+        private val DECLARED_SDR_DEVICE = DIRECT_HDR_DEVICE
+        /**
+         * Lab build only until the owner approves it for the regular app: video auto exposure then
+         * holds the selected capture rate, where the sensor ran at 60 fps whatever was selected.
+         */
+        private val CINEMATIC_FRAME_PIN = com.mobiledivecontrol.BuildConfig.BUILD_TYPE == "depthLab"
+        /**
+         * Lab build only until the owner approves it for the regular app, and only the phone family
+         * it was measured on: native LOG with Samsung's own two streams (Config.leanNativeLog).
+         */
+        private val LEAN_NATIVE_LOG = com.mobiledivecontrol.BuildConfig.BUILD_TYPE == "depthLab" &&
+            Build.MODEL.startsWith("SM-S931", ignoreCase = true)
         private const val CAMERA_GRAPH_POST_AVAILABLE_DELAY_MS = 75L
         private const val CAMERA_GRAPH_AVAILABILITY_FALLBACK_MS = 1_500L
         private const val CAMERA_BIND_RETRY_DELAY_MS = 350L
@@ -500,6 +587,12 @@ class CameraRuntimeController(
 
         /** Keep native CAF active until the housing has been still for this long. */
         private const val AF_MOTION_SETTLE_MS = 320L
+        private const val MOTION_SENSOR_PERIOD_US = 100_000
+
+        /** With autofocus off the camera must keep naming a focus target; this long without one ends the eased follow. */
+        private const val AF_FOLLOW_TARGET_TIMEOUT_MS = 600L
+        private const val AF_FOLLOW_ENABLED = false
+        private const val AF_FOLLOW_TARGET_TIMEOUT_RESULTS = 30
 
         /** Held-plane monitoring is cheap but still bounded; gesture inference owns the stream. */
         private const val AF_HOLD_MONITOR_INTERVAL_MS =
@@ -512,7 +605,7 @@ class CameraRuntimeController(
         /** Give continuous-video AF a short, smooth convergence window before locking it. */
         private const val AF_LOCK_SETTLE_MS = 650L
 
-        /** The historical hold policy allows HALs that omit the final AF state. */
+        /** Some HALs omit the final AF state; a one-shot START still locks by contract. */
         private const val AF_LOCK_RESULT_TIMEOUT_MS = 900L
 
         /** One focus tick per frame-ish: the glide reads as continuous motion, not steps. */
@@ -640,8 +733,9 @@ class CameraRuntimeController(
     private var extensionsManager: ExtensionsManager? = null
     private var samsungPortrait: SamsungPortraitBokeh? = null
     private var appliedBokehPercent: Int? = null
-    private var appliedBokehExposure: Int? = null
     private val rejectedBokehLenses = mutableSetOf<String>()
+    /** Each lens's resolved BOKEH extension, kept for its EV support (static per lens). */
+    private val resolvedBokehByLens = mutableMapOf<String, SamsungPortraitBokeh>()
     private val vendorGestureBusy = AtomicBoolean(false)
     private var lastVendorGestureMs = 0L
     private var camera: Camera? = null
@@ -699,11 +793,17 @@ class CameraRuntimeController(
             preparedRecorder.isBusy -> preparedRecorder.stop()
         }
     }
-    /** Duration is cumulative across continuation clips within one logical recording session. */
-    private var completedRecordingDurationMs = 0L
-    private var currentRecordingSegmentDurationMs = 0L
+    /**
+     * Duration is cumulative across continuation clips within one logical recording session.
+     * Main writes both, except that a CameraX segment's Status events write the segment value
+     * from [cameraXRecorderExecutor]; main resets it only while no CameraX segment is live.
+     */
+    @Volatile private var completedRecordingDurationMs = 0L
+    @Volatile private var currentRecordingSegmentDurationMs = 0L
     private var recordingSegmentFinalizingForReview = false
     private var recordingSessionActive = false
+    /** Video bitrate (bit/s) chosen when the session began, null for Auto; read only while [recordingSessionActive]. */
+    private var sessionRequestedVideoBitrateBps: Long? = null
     private var recordingSegmentStartGeneration = 0
     private var recordingSessionDirectory: File? = null
     private var recordingSessionDisplayName: String? = null
@@ -713,9 +813,22 @@ class CameraRuntimeController(
     private var recordingReviewSegmentCount = 0
     private var recordingMetadataSnapshot: CaptureMetadataSnapshot? = null
     private val recordingFinalizeExecutor = Executors.newSingleThreadExecutor()
+    /** A few ms of moov I/O per constrained take; never queued behind a publish or Save transcode. */
+    private val highSpeedBatchTimingExecutor = Executors.newSingleThreadExecutor()
     private val jpegPublishExecutor = Dispatchers.IO.asExecutor()
     /** Resume/Stop/Delete pressed before CameraX returns the finalised segment URI. */
     private var pendingRecordingAction: CameraCommand? = null
+    /** [RecordingClock.session] claimed by this controller's latest session. */
+    private var recordingClockSession = 0L
+    /**
+     * 48/100 fps Slow Motion records its 60/120 fps source; Save selects the frames and encodes
+     * them at the playback rate (the legacy contract). Main thread only.
+     */
+    private var recordingNeedsCadenceExport = false
+    private var recordingCadenceFps = 48
+    private var recordingCadencePlaybackFps = 30.0
+    /** Explicit Video bitrate of a frame-selected take's 60/120 fps source; null keeps the export's own budget. */
+    private var recordingCadenceSourceBitrateBps: Int? = null
     private var onCapabilities: ((CameraCapabilities) -> Unit)? = null
     private var onMeteredExposure: ((com.mobiledivecontrol.core.MeteredExposure) -> Unit)? = null
     private var onCameraCommand: ((CameraCommand) -> Unit)? = null
@@ -817,6 +930,32 @@ class CameraRuntimeController(
     private var onPointingGesture: ((PointingGesture) -> Unit)? = null
     private var onGraphReplacementRequired: (((() -> Unit)) -> Unit)? = null
     private var onPreviewPresented: (() -> Unit)? = null
+    /** Bound target when CameraX feeds a SurfaceView with no CameraEffect. Its session capture
+     * callback then supplies the presented signal and the watchdog heartbeat below. */
+    @Volatile private var directPresentationTarget: PreviewView? = null
+    /** Whether that callback also beats the camera-side frame counter. False on RAW/Ultra HDR
+     * graphs, whose analyzer already does, so no frame is counted twice. */
+    @Volatile private var directCaptureHeartbeat = false
+    /** The bound SurfaceView graph's Preview, re-requested while stopped: [refreshStoppedSurfaceViewPreview]. */
+    private class StoppedPreviewRefresh(
+        val bindGeneration: Long,
+        val preview: Preview,
+        val provider: Preview.SurfaceProvider,
+        val target: PreviewView,
+    )
+    private var stoppedPreviewRefresh: StoppedPreviewRefresh? = null
+    @Volatile private var lastDirectFrameAtMs = 0L
+    /** The bound graph records HDR straight into the encoder (CameraX's GL node bypassed). */
+    private var boundDirectHdrEncoder = false
+    /** The recording the bound graph declared to Samsung's HAL; every request of that session repeats it (read on the request thread). */
+    @Volatile private var boundSamsungRecording: SamsungRecording? = null
+    /** From a direct-HDR bind until its first healthy preview check or ON_PAUSE: only a stall in that window is the route's failure. */
+    private var directHdrBindUnproven = false
+    /** The current direct-HDR take delivered an encoded frame, or the app left the foreground: it is no longer judged. */
+    @Volatile private var directHdrTakeCleared = false
+    /** A stalled direct-HDR take was stopped; its Finalize rebuilds the graph on CameraX's route. */
+    private var directHdrStallRecoveryPending = false
+    private val directHdrFirmware = DirectHdrFirmwareStore(context)
     private var pointingRecognizer: PointingGestureRecognizer? = null
     // GPU-accelerated focus peaking via OpenGL shader in the CameraX preview pipeline.
     // Replaces the old CPU bitmap overlay approach which caused jitter and drift.
@@ -841,7 +980,6 @@ class CameraRuntimeController(
             if (!cameraCooling.value) {
                 cameraCooling.value = true
                 stopFocusMotionMonitor()
-                stopSkyGuideTracking()
                 pendingCaptureActionAfterGraphBind = null
                 photoTimerGeneration++
                 PhotoTimerState.remainingSeconds.intValue = 0
@@ -864,7 +1002,12 @@ class CameraRuntimeController(
                 imageCapture = null
                 cam2Session = null
                 cam2Surfaces = emptyList()
+                // A shutter interrupted by cooling never reaches the capture callbacks that
+                // release its Auto Shutter lock. A recording's own finalize releases its lock.
+                releaseShutterWhiteBalance()
             }
+            // Only stills freeze Auto Underwater. Both releases are no-ops when nothing is held.
+            releaseUnderwaterCaptureFreeze()
             return
         }
         focusPeakingProcessor?.reduceViewfinderLoad = reduceViewfinderLoad
@@ -872,7 +1015,6 @@ class CameraRuntimeController(
         if (cameraCooling.value && !recordingSessionActive) {
             cameraCooling.value = false
             startFocusMotionMonitor()
-            updateSkyGuideTracking(latestState)
             if (lifecycleOwner?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true)
                 bindCamera(force = true)
         }
@@ -912,24 +1054,6 @@ class CameraRuntimeController(
     private var recordingLimitGeneration = 0
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-    private val gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-    private var skyGuideSensorRegistered = false
-    private var skyGuideLocationManager: LocationManager? = null
-    private var skyGuideLocationListener: LocationListener? = null
-    private val skyGuideMotionListener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) {
-            if (event.sensor.type != Sensor.TYPE_GRAVITY || event.values.size < 3) return
-            val elevation = panoramaGravityElevationRadians(
-                gravityX = event.values[0],
-                gravityY = event.values[1],
-                gravityZ = event.values[2],
-            )
-            ExpertRawCaptureState.skyAltitudeDegrees.value =
-                Math.toDegrees(elevation.toDouble()).toFloat().coerceIn(-90f, 90f)
-        }
-
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-    }
     private var focusMotionMonitorRegistered = false
     @Volatile private var lastSignificantFocusMotionAtMs = 0L
 
@@ -984,6 +1108,8 @@ class CameraRuntimeController(
     private var lastPanoramaThumbnailAtMs = 0L
     private var panoramaLastLivePreviewRadians = 0f
     private var panoramaBufferGeometryLogged = false
+    private var panoramaSamplePixels = IntArray(0)
+    private var panoramaSampleColumns = IntArray(0)
     private data class PanoramaImageCrop(
         val left: Int,
         val top: Int,
@@ -1097,7 +1223,7 @@ class CameraRuntimeController(
                 )
                 PanoramaCaptureState.directionLocked.value = true
                 panoramaLastMeaningfulMotionAtMs = SystemClock.elapsedRealtime()
-                Log.i(
+                DiveLog.i(
                     TAG,
                     "Panorama auto direction: $panoramaDirection " +
                         "rightProbe=$panoramaDirectionProbeRightRadians " +
@@ -1139,7 +1265,7 @@ class CameraRuntimeController(
                         capturedFrames = panoramaFrames.size,
                     )
                 ) {
-                    Log.i(
+                    DiveLog.i(
                         TAG,
                         "Panorama reverse finish: reverse=$panoramaReverseRadians " +
                             "sweep=$panoramaSweepRadians frames=${panoramaFrames.size}",
@@ -1225,11 +1351,22 @@ class CameraRuntimeController(
             if (manualFocusRequestFor(latestState) != null) return
             val now = SystemClock.elapsedRealtime()
             lastSignificantFocusMotionAtMs = now
+            if (preparedRecorder.focusesOnRequest) {
+                // No continuous autofocus follows the movement here: one run once the housing is still.
+                if (!settledRefocusPending) {
+                    settledRefocusPending = true
+                    cameraRequestHandler.postDelayed(settledRefocus, AF_MOTION_SETTLE_MS)
+                }
+                return
+            }
             // Release on the first deliberate movement, while the new subject is entering the
             // frame. Waiting until motion stopped was the responsiveness regression: the lens
             // could not even begin following until the entire turn plus 320 ms had elapsed.
             // Subsequent gyro samples only extend the relock deadline; they do not resubmit AF.
-            releaseAutofocusForTracking("camera movement", AF_MOTION_SETTLE_MS)
+            releaseAutofocusForTracking(
+                "camera movement",
+                AutofocusHoldPolicy.motionSettleMs(latestState.activeMode.captureType == CameraCaptureType.Video),
+            )
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -1256,11 +1393,21 @@ class CameraRuntimeController(
     ): CameraCaptureSession.CaptureCallback = object : CameraCaptureSession.CaptureCallback() {
         private val surfaceTracker = RepeatingSurfaceTracker<CameraCaptureSession, android.view.Surface>()
         private val lastCompletedResult = AtomicReference<TotalCaptureResult>()
+        private val firstPresentedFrame = FirstPresentedFrameGate()
+        private val presentationSession = AtomicReference<CameraCaptureSession?>()
         private val targetsMethod by lazy { CaptureRequest::class.java.getDeclaredMethod("getTargets").apply { isAccessible = true } }
 
         @Suppress("UNCHECKED_CAST")
         private fun targetsOf(request: CaptureRequest): List<android.view.Surface> =
             (targetsMethod.invoke(request) as? Collection<android.view.Surface>)?.toList().orEmpty()
+
+        /** Every new CameraCaptureSession (stop/start, reopen, reconfiguration) re-arms the
+         * presented signal, so the reopened stream reports its first shown frame again. */
+        private fun trackPresentationSession(session: CameraCaptureSession) {
+            if (presentationSession.get() === session) return
+            val previous = presentationSession.getAndSet(session)
+            if (previous != null && previous !== session) firstPresentedFrame.rearm()
+        }
 
         override fun onCaptureStarted(
             session: CameraCaptureSession,
@@ -1284,12 +1431,24 @@ class CameraRuntimeController(
                     cam2Surfaces = surfaces
                     focusRampBuilder = null
                     lastAppliedSessionSignature = null
-                    Log.i(TAG, "CameraX repeating targets changed: ${surfaces.size}; refreshing native focus route")
+                    DiveLog.i(TAG, "CameraX repeating targets changed: ${surfaces.size}; refreshing native focus route")
                     applySessionState(latestState, force = true)
                 }
             } catch (error: Exception) {
                 Log.w(TAG, "Could not track CameraX repeating targets", error)
             }
+        }
+
+        override fun onCaptureBufferLost(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            target: android.view.Surface,
+            frameNumber: Long,
+        ) {
+            // Re-arm first, so a loss on a new session's first frame still defers that frame.
+            trackPresentationSession(session)
+            // That frame never reached its consumer; it must not lift the transition cover.
+            firstPresentedFrame.onBufferLost()
         }
 
         override fun onCaptureCompleted(
@@ -1305,6 +1464,29 @@ class CameraRuntimeController(
             // Preview and VideoCapture can forward the exact same HAL result. Keep callbacks on
             // all use cases for graph handoffs, but process each distinct result once.
             if (lastCompletedResult.getAndSet(result) === result) return
+            directPresentationTarget?.let { target ->
+                if (!directCamera2RecorderBusy() && !preparedRecorder.ownsCamera) {
+                    // SurfaceView has no frame listener. Each completed repeating result is this
+                    // graph's camera-side heartbeat (watchdog and frame counter); the displayed-
+                    // frame marker is recorded once, when the cover lifts.
+                    val now = SystemClock.elapsedRealtime()
+                    lastDirectFrameAtMs = now
+                    if (directCaptureHeartbeat) CameraPipelineTelemetry.recordDirectPreviewFrame(now)
+                    trackPresentationSession(session)
+                    if (firstPresentedFrame.onCompleted()) {
+                        // Metadata can precede the buffer: wait two vsyncs before lifting the cover.
+                        target.postOnAnimation {
+                            target.postOnAnimation {
+                                if (generation == cameraBindGeneration && previewView?.target === target) {
+                                    DiveLog.i(TAG, "CameraX direct preview presented: bind=$generation")
+                                    CameraPipelineTelemetry.recordDisplayedFrame(generation)
+                                    onPreviewPresented?.invoke()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             CameraControlTrace.record(if (nativeFocusActive) "ManualFocus" else "CameraX", request, result, context, session)
             portraitTracker?.let { tracker ->
                 val face = result.get(CaptureResult.STATISTICS_FACES)?.maxByOrNull {
@@ -1315,7 +1497,8 @@ class CameraRuntimeController(
             if (boundSuperSteadyRequested) {
                 val accepted = runCatching { result.get(SamsungSuperSteady.resultKey)?.toInt() == 1 }.getOrDefault(false)
                 if (accepted) superSteadyUnconfirmedFrames = 0
-                else if (++superSteadyUnconfirmedFrames == 60) cameraRequestHandler.post {
+                // Saturates at 60: reports once and can never wrap back through 60.
+                else if (superSteadyUnconfirmedFrames < 60 && ++superSteadyUnconfirmedFrames == 60) cameraRequestHandler.post {
                     reportRuntimeFailure("The camera did not confirm Samsung Super Steady")
                 }
             } else superSteadyUnconfirmedFrames = 0
@@ -1328,7 +1511,7 @@ class CameraRuntimeController(
                 cam2Session = session
                 try {
                     cam2Surfaces = targetsOf(request)
-                    Log.d(TAG, "Native: captured session + ${cam2Surfaces.size} surfaces")
+                    DiveLog.d(TAG, "Native: captured session + ${cam2Surfaces.size} surfaces")
                 } catch (e: Exception) {
                     Log.w(TAG, "Native: cannot capture surfaces: ${e.message}")
                 }
@@ -1356,6 +1539,9 @@ class CameraRuntimeController(
                     // vendor key drives the lens). Samsung reads the same element.
                     if (info.size > 3) lastObservedVendorLensPos = info[3]
                 }
+            }
+            if (afFollowActive && android.os.Looper.myLooper() === cameraRequestHandler.looper) {
+                observeAutofocusFollow(result)
             }
             // AWB truth is latched ONLY while white balance is genuinely auto. While a manual
             // kelvin or the underwater filter drives the request, these results echo our own
@@ -1393,7 +1579,7 @@ class CameraRuntimeController(
                 vendorColorTempResultKey = makeVendorResultKey("samsung.android.control.colorTemperature")
                 vendorEvMeterResultKey = makeVendorResultKey("samsung.android.control.evCompensationValue")
             }
-            val meteredWbKelvin = readVendorResult(result, vendorColorTempResultKey) { vendorColorTempResultKey = null }
+            val meteredWbKelvin = readVendorKelvin(result)
             val meteredEvTenths = readVendorResult(result, vendorEvMeterResultKey) { vendorEvMeterResultKey = null }
             val underwaterTelemetry = underwaterCommandSolution.takeIf { underwaterModeEnabled(latestState) }
             onMeteredExposure?.invoke(
@@ -1455,7 +1641,7 @@ class CameraRuntimeController(
             val resultGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let {
                 String.format(java.util.Locale.US, "%.2f/%.2f", it.red, it.blue)
             }
-            Log.d(
+            DiveLog.d(
                 TAG,
                 "CaptureResult fd=$fd af=$af afState=$afState lpEcho=$lp lpActual=$lastObservedVendorLensPos " +
                     "wanted=$lastCommandedLensPos physical=$physicalId focal=${focalLengthMm}mm native=$nativeFocusActive " +
@@ -1488,7 +1674,7 @@ class CameraRuntimeController(
             }?.let { suggestion ->
                 if (suggestion != suggestedHyperlapseMotionSpeedMode) {
                     suggestedHyperlapseMotionSpeedMode = suggestion
-                    Log.i(TAG, "Samsung Hyperlapse Auto suggestion=$suggestion")
+                    DiveLog.i(TAG, "Samsung Hyperlapse Auto suggestion=$suggestion")
                 }
             }
         }
@@ -1510,9 +1696,16 @@ class CameraRuntimeController(
                 .firstOrNull { it.name == "samsung.android.control.recordingMotionSpeedMode" }
                 as? CaptureRequest.Key<Int>
         }.onFailure { error ->
-            Log.d(TAG, "Samsung Hyperlapse vendor request is unavailable", error)
+            DiveLog.d(TAG, "Samsung Hyperlapse vendor request is unavailable", error)
         }.getOrNull()
     }
+
+    /**
+     * Samsung's own white-balance estimate in kelvin. The HAL reports 0 where it has none, as in
+     * the variable-rate viewfinder of a 240 fps session; that is no reading, not the lowest kelvin.
+     */
+    private fun readVendorKelvin(result: CaptureResult): Int? =
+        readVendorResult(result, vendorColorTempResultKey) { vendorColorTempResultKey = null }?.takeIf { it > 0 }
 
     private fun readVendorResult(
         result: CaptureResult,
@@ -1543,6 +1736,8 @@ class CameraRuntimeController(
         readCameraState: (() -> CameraState)? = null,
     ) {
         val attachGeneration = ++cameraAttachGeneration
+        // Once per process, before this process can create any recording file.
+        RecordingRecovery.start(context, initialState.recordingSaveLocation)
         cameraInitializationComplete = false
         this.previewView = previewView
         this.lifecycleOwner = lifecycleOwner
@@ -1630,6 +1825,13 @@ class CameraRuntimeController(
     private var presentedGraphTransitionLogged = false
     private var latestRequestedCameraGraphKey: CameraGraphKey? = null
     private var deferredNavigationGraphKey: CameraGraphKey? = null
+    /**
+     * Main thread only. Graph shapes whose full use-case set (with ImageAnalysis) CameraX rejected
+     * as over the stream budget while the analysis-less retry bound. Binding those without the
+     * analysis leg directly gives the same session and skips a failed stream-spec search. Cleared
+     * with the provider in [rebuildCameraProviderAndBind]; never persisted.
+     */
+    private val analysisRejectedGraphs = HashSet<Triple<CameraGraphKey, CameraModeId, Boolean>>()
     private var pendingCaptureActionAfterGraphBind: (() -> Unit)? = null
     private val pendingStillCapture = PendingStillCapture()
     private val pendingStillCaptureTimeout = Runnable {
@@ -1650,101 +1852,36 @@ class CameraRuntimeController(
         focusMotionMonitorRegistered = sensorManager.registerListener(
             focusMotionListener,
             sensor,
-            SensorManager.SENSOR_DELAY_GAME,
+            // Ten readings a second: a person cannot tell a faster reaction apart, and the sensor
+            // hub wakes the processor a fifth as often.
+            MOTION_SENSOR_PERIOD_US,
         )
     }
 
     private fun stopFocusMotionMonitor() {
+        cameraRequestHandler.removeCallbacks(settledRefocus)
+        settledRefocusPending = false
         if (!focusMotionMonitorRegistered) return
         sensorManager.unregisterListener(focusMotionListener)
         focusMotionMonitorRegistered = false
     }
 
-    private fun updateSkyGuideTracking(cameraState: CameraState) {
-        val enabled = cameraState.activeMode ==
-            com.mobiledivecontrol.core.CameraModeId.ExpertRaw &&
-            currentValue(cameraState, ".sky_guide") == "On"
-        if (!enabled) {
-            stopSkyGuideTracking()
-            return
-        }
-        if (!skyGuideSensorRegistered) {
-            gravitySensor?.let { sensor ->
-                skyGuideSensorRegistered = sensorManager.registerListener(
-                    skyGuideMotionListener,
-                    sensor,
-                    SensorManager.SENSOR_DELAY_GAME,
-                )
+    /**
+     * The one pending check behind a movement where [PreparedCamera2Recorder.focusesOnRequest]:
+     * gyro samples only move [lastSignificantFocusMotionAtMs], and autofocus runs once the housing
+     * has been still for [AF_MOTION_SETTLE_MS].
+     */
+    private var settledRefocusPending = false
+    private val settledRefocus = object : Runnable {
+        override fun run() {
+            val wait = lastSignificantFocusMotionAtMs + AF_MOTION_SETTLE_MS - SystemClock.elapsedRealtime()
+            if (wait > 0L) {
+                cameraRequestHandler.postDelayed(this, wait)
+            } else {
+                settledRefocusPending = false
+                if (manualFocusRequestFor(latestState) == null) preparedRecorder.refocus()
             }
         }
-        updateSkyGuideObserverLocation()
-    }
-
-    private fun stopSkyGuideTracking() {
-        if (skyGuideSensorRegistered) {
-            sensorManager.unregisterListener(skyGuideMotionListener)
-            skyGuideSensorRegistered = false
-        }
-        val listener = skyGuideLocationListener
-        if (listener != null) {
-            runCatching { skyGuideLocationManager?.removeUpdates(listener) }
-            skyGuideLocationListener = null
-            skyGuideLocationManager = null
-        }
-    }
-
-    private fun updateSkyGuideObserverLocation() {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
-            PackageManager.PERMISSION_GRANTED &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) !=
-            PackageManager.PERMISSION_GRANTED
-        ) return
-        val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val providers = runCatching { manager.getProviders(true) }.getOrDefault(emptyList())
-        val latest = providers
-            .mapNotNull { provider -> runCatching { manager.getLastKnownLocation(provider) }.getOrNull() }
-            .maxByOrNull { it.time }
-        latest?.let(::publishSkyGuideLocation)
-
-        // A permission grant does not guarantee Android already has a cached fix. Ask the live
-        // providers and keep the listener only until the first usable coordinate arrives. The
-        // observer location then remains local and is reused by the offline sky projection.
-        if (skyGuideLocationListener != null || providers.isEmpty()) return
-        val listener = LocationListener { location ->
-            publishSkyGuideLocation(location)
-            skyGuideLocationListener?.let { active ->
-                runCatching { manager.removeUpdates(active) }
-            }
-            skyGuideLocationListener = null
-            skyGuideLocationManager = null
-        }
-        skyGuideLocationListener = listener
-        skyGuideLocationManager = manager
-        val requested = providers
-            .filterNot { it == LocationManager.PASSIVE_PROVIDER }
-            .any { provider ->
-                runCatching {
-                    manager.requestLocationUpdates(
-                        provider,
-                        0L,
-                        0f,
-                        listener,
-                        Looper.getMainLooper(),
-                    )
-                }.onFailure { error ->
-                    Log.w(TAG, "Sky Guide location request failed for $provider", error)
-                }.isSuccess
-            }
-        if (!requested) {
-            skyGuideLocationListener = null
-            skyGuideLocationManager = null
-        }
-    }
-
-    private fun publishSkyGuideLocation(location: Location) {
-        if (!location.latitude.isFinite() || !location.longitude.isFinite()) return
-        ExpertRawCaptureState.observerLatitudeDegrees.value = location.latitude
-        ExpertRawCaptureState.observerLongitudeDegrees.value = location.longitude
     }
 
     /**
@@ -1763,6 +1900,9 @@ class CameraRuntimeController(
                     cancelResumeStreamCheck()
                     resumeStreamCheckStartedAtMs = 0L
                     focusPeakingProcessor?.lastDrawSuccessAtMs = 0L
+                    // A stall after leaving the foreground says nothing about the direct HDR route.
+                    directHdrBindUnproven = false
+                    directHdrTakeCleared = true
                     if (directCamera2RecorderBusy()) {
                         // Match Samsung Camera: leaving the foreground closes and saves the
                         // current segment before SurfaceView destruction and camera eviction.
@@ -1786,6 +1926,8 @@ class CameraRuntimeController(
                     pendingUnavailableCameraRecovery?.let(cameraRequestHandler::post)
                     scheduleResumeStreamCheck(owner)
                 }
+                // Posted: CameraX detaches the camera during this same ON_STOP dispatch.
+                Lifecycle.Event.ON_STOP -> cameraRequestHandler.post { refreshStoppedSurfaceViewPreview(owner) }
                 else -> Unit
             }
         }
@@ -1822,10 +1964,16 @@ class CameraRuntimeController(
                 processor.lastDrawSuccessAtMs > 0L &&
                     now - processor.lastDrawSuccessAtMs < PREVIEW_HEARTBEAT_FRESH_MS
             } ?: false
+            // On a direct SurfaceView graph STREAMING only means "camera open"; require the
+            // session-callback heartbeat as well, exactly as an effect graph requires its GL draw.
+            val directHeartbeatRequired = !boundPreviewUsesEffect && directPresentationTarget != null
+            val directFrameAtMs = lastDirectFrameAtMs
             val presentationHealthy = previewPresentationHealthy(
                 previewStreaming = pv.target.previewStreamState.value == PreviewView.StreamState.STREAMING,
-                effectProcessorPresent = boundPreviewUsesEffect && effectProcessor != null,
-                effectHeartbeatFresh = effectHeartbeatFresh,
+                effectProcessorPresent = (boundPreviewUsesEffect && effectProcessor != null) || directHeartbeatRequired,
+                effectHeartbeatFresh = if (directHeartbeatRequired) {
+                    directFrameAtMs > 0L && now - directFrameAtMs < PREVIEW_HEARTBEAT_FRESH_MS
+                } else effectHeartbeatFresh,
             )
             if (activeRecording != null || directCamera2RecorderBusy() || preparedRecorder.ownsCamera) {
                 return@Runnable
@@ -1847,6 +1995,7 @@ class CameraRuntimeController(
                 PreviewRecoveryDecision.Healthy -> {
                     previewRecoveryAttempts = 0
                     previewRecoveryRebindInProgress = false
+                    directHdrBindUnproven = false
                 }
                 PreviewRecoveryDecision.Wait ->
                     scheduleResumeStreamCheck(owner, RESUME_STREAM_RETRY_MS)
@@ -1856,6 +2005,14 @@ class CameraRuntimeController(
                         CameraPipelineTelemetry.recordBindWarning("Samsung portrait preview did not start; using on-device blur")
                         bindCamera(force = true)
                         return@Runnable
+                    }
+                    // A direct-HDR graph that never showed a frame is the failure CameraX's
+                    // workaround prevents: keep the workaround on this firmware from the rebuild
+                    // below onwards. A graph that has streamed, or left the foreground, stalled for
+                    // another reason and keeps its route.
+                    if (directHdrBindUnproven) {
+                        directHdrBindUnproven = false
+                        noteDirectHdrFailure("preview stalled after bind")
                     }
                     if (cameraProviderRebuildInProgress) {
                         // Provider shutdown/acquisition is asynchronous. A second recovery here
@@ -1891,6 +2048,29 @@ class CameraRuntimeController(
     private fun cancelResumeStreamCheck() {
         pendingResumeStreamCheck?.let(cameraRequestHandler::removeCallbacks)
         pendingResumeStreamCheck = null
+    }
+
+    /**
+     * A SurfaceView loses its Surface with the window on every stop. PreviewView invalidates the
+     * old request only when the new Surface arrives, after CameraX has started a session for the
+     * reopened camera, so that session is torn down and a second one configured (about 340 ms
+     * more than a TextureView resume on the S25). While stopped, CameraX is detached and the camera
+     * closed, so the Preview pipeline is rebuilt here at no camera cost: PreviewView spends its
+     * pending invalidation on the first new request and keeps the second until the Surface
+     * returns, and the reopened camera configures one session, as it does for a TextureView.
+     */
+    private fun refreshStoppedSurfaceViewPreview(owner: LifecycleOwner) {
+        val refresh = stoppedPreviewRefresh ?: return
+        if (refresh.bindGeneration != cameraBindGeneration ||
+            owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+            cameraProvider?.isBound(refresh.preview) != true
+        ) return
+        val surfaceView = (0 until refresh.target.childCount)
+            .firstNotNullOfOrNull { refresh.target.getChildAt(it) as? android.view.SurfaceView } ?: return
+        // A Surface that survived the stop leaves nothing pending in PreviewView.
+        if (surfaceView.holder.surface.isValid) return
+        refresh.preview.setSurfaceProvider(refresh.provider)
+        refresh.preview.setSurfaceProvider(refresh.provider)
     }
 
     private fun cancelCameraBindRetry(resetAttempts: Boolean = false) {
@@ -2047,7 +2227,7 @@ class CameraRuntimeController(
                     cameraReleaseConfirmed = true
                     clearPendingCameraAvailabilityCallback()
                     cameraRequestHandler.removeCallbacks(bind)
-                    Log.d(TAG, "Camera $cameraId released; binding the latest requested graph")
+                    DiveLog.d(TAG, "Camera $cameraId released; binding the latest requested graph")
                     cameraRequestHandler.postDelayed(bind, CAMERA_GRAPH_POST_AVAILABLE_DELAY_MS)
                 }
             }
@@ -2070,6 +2250,7 @@ class CameraRuntimeController(
         imageCapture = null
         imageAnalysis = null
         videoCapture = null
+        clearDirectHdrBinding()
         cameraRequestHandler.postDelayed(bind, CAMERA_GRAPH_AVAILABILITY_FALLBACK_MS)
     }
 
@@ -2082,6 +2263,34 @@ class CameraRuntimeController(
     fun copyPreviewForTransition(callback: (android.graphics.Bitmap?) -> Unit) {
         if (preparedRecorder.ownsCamera) preparedRecorder.copyPreview(callback)
         else callback(previewView?.target?.bitmap)
+    }
+
+    /**
+     * One asynchronous, half-size copy of the CameraX SurfaceView viewfinder, taken at pause
+     * while its Surface still exists. A SurfaceView loses that Surface on every stop, where the
+     * legacy TextureView kept its last image, so this copy covers the restart. Null when no
+     * CameraX SurfaceView graph is presenting or the copy fails; never blocks the main thread.
+     */
+    fun copySurfaceViewPreviewForResume(callback: (android.graphics.Bitmap?) -> Unit) {
+        val source = previewView?.target?.takeIf {
+            it.implementationMode == PreviewView.ImplementationMode.PERFORMANCE && camera != null &&
+                !preparedRecorder.ownsCamera && !directCamera2RecorderBusy()
+        }?.let { target -> (0 until target.childCount).firstNotNullOfOrNull { target.getChildAt(it) as? android.view.SurfaceView } }
+        if (source == null || !source.holder.surface.isValid || source.width <= 0 || source.height <= 0) {
+            callback(null)
+            return
+        }
+        val bitmap = android.graphics.Bitmap.createBitmap((source.width / 2).coerceAtLeast(1),
+            (source.height / 2).coerceAtLeast(1), android.graphics.Bitmap.Config.ARGB_8888)
+        try {
+            android.view.PixelCopy.request(source, bitmap, { result ->
+                if (result == android.view.PixelCopy.SUCCESS) callback(bitmap)
+                else { bitmap.recycle(); callback(null) }
+            }, cameraRequestHandler)
+        } catch (_: IllegalArgumentException) {
+            bitmap.recycle()
+            callback(null)
+        }
     }
 
     /** Cover both CameraX and direct Camera2 handoffs before retiring their surfaces. */
@@ -2105,7 +2314,7 @@ class CameraRuntimeController(
     private fun schedulePresentedGraphTransition(delayMs: Long = 50L) {
         if (pendingPresentedGraphTransition != null) return
         if (!presentedGraphTransitionLogged) {
-            Log.d(TAG, "Coalescing graph change until the active binding is stably presenting")
+            DiveLog.d(TAG, "Coalescing graph change until the active binding is stably presenting")
             presentedGraphTransitionLogged = true
         }
         lateinit var transition: Runnable
@@ -2278,7 +2487,7 @@ class CameraRuntimeController(
         expectedAttachGeneration: Long,
     ) {
         if (cameraProviderRebuildInProgress) {
-            Log.d(TAG, "CameraX provider rebuild already owns preview recovery")
+            DiveLog.d(TAG, "CameraX provider rebuild already owns preview recovery")
             return
         }
         cameraProviderRebuildInProgress = true
@@ -2299,8 +2508,10 @@ class CameraRuntimeController(
         imageCapture = null
         imageAnalysis = null
         videoCapture = null
+        clearDirectHdrBinding()
         cameraInitializationComplete = false
         extensionsManager = null
+        analysisRejectedGraphs.clear()
 
         val staleProvider = cameraProvider
         cameraProvider = null
@@ -2414,12 +2625,23 @@ class CameraRuntimeController(
         cameraProviderRebuildGeneration++
         cameraProviderRebuildInProgress = false
         cameraInitializationComplete = false
+        // Owner rule: leaving Camera mode mid-take ends and saves it, like Stop, ON_PAUSE and
+        // thermal Cooling (detach used to release the recorders and delete the take). The
+        // reducer's Stop effect can no longer reach this controller, so stop here too; with
+        // initialization cleared, no recorder callback rebinds the camera meanwhile. A user
+        // Delete parked behind a finalize is never turned into a publish.
+        // The finalize and publish then complete on this detached controller. They need only
+        // context, recordingFinalizeExecutor and PreparedCamera2Recorder's finalizer, which are
+        // never shut down: detach must never call preparedRecorder.dispose().
+        if (recordingSessionActive && pendingRecordingAction != CameraCommand.DeleteVideoRecording) {
+            onCameraCommand?.invoke(CameraCommand.StopVideoRecording)
+            stopVideoRecording()
+        }
         photoTimerGeneration++
         PhotoTimerState.remainingSeconds.intValue = 0
         cameraBindGeneration++
         cancelExpertSequence("", announce = false)
         ExpertRawCaptureState.reset()
-        stopSkyGuideTracking()
         discardPendingPanoramaReview(deleteFile = true)
         cancelPanoramaCapture("Camera closed")
         val panoramaEngineToRelease = samsungPanoramaEngine
@@ -2434,6 +2656,7 @@ class CameraRuntimeController(
         cancelCameraGraphBindAfterRelease()
         graphReplacementPresentationPending = false
         cancelPresentedGraphTransition()
+        cancelPreparedBitrateReopen()
         pendingCameraBindGraphKey = null
         exhaustedCameraBindGraphKey = null
         latestRequestedCameraGraphKey = null
@@ -2448,7 +2671,8 @@ class CameraRuntimeController(
         resumeObserverOwner = null
         cameraProvider?.unbindAll()
         camera2EightKRecorder.release()
-        preparedRecorder.release()
+        // Idle: the same as release(). Busy: the take above finishes stopping, then releases.
+        preparedRecorder.suspendPreview()
         panoramaActionSound.release()
         cameraRequestHandler.removeCallbacks(directRecordingClockRunnable)
         camera = null
@@ -2478,6 +2702,9 @@ class CameraRuntimeController(
         nativeFocusActive = false
         afSearchGen++
         afPullActive = false
+        afFollowActive = false
+        afFollowCapability = null
+        nativeZoomOverride = null
         afTracking = false
         afLocked = false
         afLockPending = false
@@ -2506,6 +2733,7 @@ class CameraRuntimeController(
         samsungPortrait = null
         appliedBokehPercent = null
         rejectedBokehLenses.clear()
+        resolvedBokehByLens.clear()
         portraitTracker?.close()
         portraitTracker = null
         focusAssistExecutor.execute { portraitSegmenter?.close(); portraitSegmenter = null }
@@ -2519,6 +2747,8 @@ class CameraRuntimeController(
         onCameraCommand = null
         onGraphReplacementRequired = null
         onPreviewPresented = null
+        directPresentationTarget = null
+        stoppedPreviewRefresh = null
         val recognizerToClose = pointingRecognizer
         pointingRecognizer = null
         recognizerToClose?.let { recognizer ->
@@ -2528,9 +2758,6 @@ class CameraRuntimeController(
 
     fun updateHeading(degrees: Double?) {
         latestHeadingDegrees = degrees
-        if (degrees != null) {
-            ExpertRawCaptureState.skyAzimuthDegrees.value = (((degrees % 360.0) + 360.0) % 360.0).toFloat()
-        }
     }
 
     /** Housing packets also arrive between camera commands. Only depth-dependent colour needs
@@ -2567,6 +2794,8 @@ class CameraRuntimeController(
     ) {
         val previousMode = latestState.activeMode
         if (previousMode != cameraState.activeMode) {
+            // A shot queued behind a graph change belongs to the mode it was pressed in.
+            pendingCaptureActionAfterGraphBind = null
             photoTimerGeneration++
             PhotoTimerState.remainingSeconds.intValue = 0
         }
@@ -2593,7 +2822,6 @@ class CameraRuntimeController(
             // recording; no stale capture-only lock may survive a visible mode change.
             releaseShutterWhiteBalance()
         }
-        updateSkyGuideTracking(cameraState)
         when {
             underwater && !previousUnderwater -> seedUnderwaterWhiteBalance(cameraState, now)
             !underwater && previousUnderwater -> {
@@ -2615,7 +2843,7 @@ class CameraRuntimeController(
         if (cameraProvider == null || previewView == null || lifecycleOwner == null ||
             !cameraInitializationComplete
         ) {
-            Log.d(TAG, "applyState: early return (camera graph not initialized)")
+            DiveLog.d(TAG, "applyState: early return (camera graph not initialized)")
             return
         }
 
@@ -2747,7 +2975,7 @@ class CameraRuntimeController(
                 return
             }
             cancelPresentedGraphTransition()
-            Log.d(TAG, "applyState: rebinding camera")
+            DiveLog.d(TAG, "applyState: rebinding camera")
             focusSlewGen++
             bindCamera(force = true)
         } else {
@@ -2755,6 +2983,7 @@ class CameraRuntimeController(
             boundLensValue = selectedLens
             if (lensChanged) reportCameraCapabilities()
             boundExpectedFocalLengthMm = activeLensProfile?.focalLengthMm
+            releaseCaptureQueuedBehindRevertedGraph()
             applySessionStateWithFocusSlew(cameraState)
         }
     }
@@ -2928,10 +3157,10 @@ class CameraRuntimeController(
         lastUnderwaterCommandAtMs = nowMs
         underwaterTraceExecutor.execute {
             underwaterTrace.start(nowMs, System.currentTimeMillis())?.let { file ->
-                Log.i(TAG, "AU trace started: ${file.absolutePath}")
+                DiveLog.i(TAG, "AU trace started: ${file.absolutePath}")
             }
         }
-        Log.i(TAG, "AU seeded at ${seedKelvin}K from OEM AWB")
+        DiveLog.i(TAG, "AU seeded at ${seedKelvin}K from OEM AWB")
         return true
     }
 
@@ -3034,10 +3263,31 @@ class CameraRuntimeController(
                     // this throttle with the newest sub-threshold estimate.
                     underwaterCommandSolution = estimate
                     lastUnderwaterCommandAtMs = SystemClock.elapsedRealtime()
-                    applySessionState(latestState)
+                    deliverUnderwaterCommand()
                 }
             }
         }, delay)
+    }
+
+    /**
+     * Sends a newly published Auto Underwater command to whatever owns the camera. The direct
+     * recorders have no CameraX session and no analysis stream, so depth is their only live
+     * input; legacy reached them on the next pressure tick through applyState. Both recorders
+     * drop an unchanged request themselves.
+     */
+    private fun deliverUnderwaterCommand() {
+        when {
+            cameraNeedsCooling() -> Unit
+            camera2EightKRecorder.isBusy -> camera2EightKRecorder.cameraId?.let { id ->
+                camera2EightKRecorder.update(resolveLookPlan(latestState, id, LookPipeline.EightK),
+                    recorderZoomRatio(latestState, id), manualFocusRequestFor(latestState)?.diopters)
+            }
+            // Same routing as applyState: a recorder that is being replaced keeps its last look.
+            preparedRecorder.ownsCamera -> if (usesPreparedRecorder(latestState)) {
+                preparedRecorder.config?.cameraId?.let { preparedRecorder.update(preparedControls(it)) }
+            }
+            else -> applySessionState(latestState)
+        }
     }
 
     /**
@@ -3048,6 +3298,34 @@ class CameraRuntimeController(
      * this file already, so the analyzer skips the measurement entirely when nothing wants it.
      */
     @Volatile private var afPullActive = false
+
+    /** Eases the lens toward the camera's own focus target while autofocus is selected for video. */
+    private val afFollower = AutofocusPullFollower()
+
+    /** True while [afFollower] owns the lens: the request carries autofocus off and [afHoldDiopters]. */
+    @Volatile private var afFollowActive = false
+
+    /** Lenses whose results carried no focus target with autofocus off; they keep the camera's own autofocus. */
+    private val afFollowUnavailable = java.util.concurrent.ConcurrentHashMap.newKeySet<LensFocusCapabilityProfile>()
+    private var afFollowCapability: LensFocusCapabilityProfile? = null
+    private var afFollowLastTargetAtMs = 0L
+    private var afFollowResultsWithoutTarget = 0
+    private var afFollowLastStepNs = 0L
+    private var afFollowSpeedState: CameraState? = null
+    private var afFollowSpeedNearer = 0.0
+    private var afFollowSpeedFarther = 0.0
+
+    /** The zoom an eased zoom step has reached while the eased follow owns the request. */
+    @Volatile private var nativeZoomOverride: Float? = null
+
+    /** `samsung.android.control.dofSingleData`: element 1 is the lens position phase detection asks for. */
+    private val vendorFocusTargetKey: CaptureResult.Key<IntArray>? by lazy {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) null else try {
+            CaptureResult.Key("samsung.android.control.dofSingleData", IntArray::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /**
      * Contrast in the middle of the frame, from the RGBA analysis plane.
@@ -3125,7 +3403,12 @@ class CameraRuntimeController(
                 ?: characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                     ?.firstOrNull()?.toDouble()
         } ?: return@runCatching DEFAULT_HORIZONTAL_FOV_DEGREES
-        val effectiveFocal = focalLengthMm * latestState.zoomFactor.coerceAtLeast(1.0)
+        // The zoom counts from the widest lens and the focal length is the open lens's own, so a
+        // tele lens at its own ratio is unzoomed. 2x is a crop of the main lens, not a lens.
+        val zoom = latestState.zoomFactor
+        val lens = if (zoom <= 1.0) "" else selectedLensValue(latestState)
+        val lensRatio = if (lens == "3x" || lens == "5x") requestedZoomRatio(lens) else 1.0
+        val effectiveFocal = focalLengthMm * (zoom / lensRatio).coerceAtLeast(1.0)
         2.0 * atan(sensorWidthMm / (2.0 * effectiveFocal)) * 180.0 / Math.PI
     }.getOrDefault(DEFAULT_HORIZONTAL_FOV_DEGREES)
 
@@ -3149,6 +3432,19 @@ class CameraRuntimeController(
      */
     private fun releaseAutofocusForTracking(reason: String, settleMs: Long) {
         if (manualFocusRequestFor(latestState) != null) return
+        // The eased follow already tracks every frame; movement needs nothing more from it.
+        if (afFollowActive) return
+        if (afFollowEligible(latestState)) {
+            cameraRequestHandler.post {
+                if (!afFollowActive && !startAutofocusFollow(reason)) releaseAutofocusToCamera(reason, settleMs)
+            }
+            return
+        }
+        releaseAutofocusToCamera(reason, settleMs)
+    }
+
+    private fun releaseAutofocusToCamera(reason: String, settleMs: Long) {
+        if (manualFocusRequestFor(latestState) != null || afFollowActive) return
         val wasLocked = afLocked || afLockPending
         val eligibleAt = SystemClock.elapsedRealtime() + settleMs
         if (!wasLocked && afTracking) {
@@ -3171,7 +3467,7 @@ class CameraRuntimeController(
         // also steals the results its flash/AE pre-capture sequence is waiting for.
         if (releasingCommandedPlane) camera?.let { applyCamera2Options(latestState, it) }
         if (wasLocked || reason == "session start" || reason == "entered auto") {
-            Log.d(TAG, "Autofocus: tracking ($reason), lock after ${settleMs}ms settle")
+            DiveLog.d(TAG, "Autofocus: tracking ($reason), lock after ${settleMs}ms settle")
         }
     }
 
@@ -3199,7 +3495,7 @@ class CameraRuntimeController(
             if (trigger == CameraMetadata.CONTROL_AF_TRIGGER_START) {
                 afLockPending = true
                 afLockRequestedAtMs = SystemClock.elapsedRealtime()
-                Log.d(TAG, "Autofocus: one-shot lock requested")
+                DiveLog.d(TAG, "Autofocus: one-shot lock requested")
             }
             true
         } catch (error: Exception) {
@@ -3214,30 +3510,148 @@ class CameraRuntimeController(
         if (manualFocusRequestFor(latestState) != null) return
         val state = result.get(CaptureResult.CONTROL_AF_STATE)
         if (afLockPending) {
-            val lockedByHal = state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED
+            val lockedByHal = afLockConfirmedByHal(state)
             val timedOut = now - afLockRequestedAtMs >= AF_LOCK_RESULT_TIMEOUT_MS
-            if (shouldReleaseFailedAfLock(state, timedOut)) {
-                // Release a failed lock so continuous AF can reacquire the subject.
-                releaseAutofocusForTracking("unconfirmed focus", AF_LOCK_SETTLE_MS)
-            } else if (lockedByHal || timedOut) {
+            if (lockedByHal || timedOut) {
                 afLockPending = false
                 afLocked = true
                 afTracking = false
                 afHoldStartedAtMs = now
                 afHoldSharpness = latestSharpness.takeIf { it > 0.0 }
                 afSharpnessLossSamples = 0
-                Log.d(
+                DiveLog.d(
                     TAG,
                     "Autofocus: locked state=$state${if (timedOut && !lockedByHal) " (HAL timeout)" else ""}",
                 )
             }
             return
         }
-        val passivelyFocused = state == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED
-        val settleTimedOut = state == null && now - afLockEligibleAtMs >= AF_LOCK_RESULT_TIMEOUT_MS
-        if (passivelyFocused || settleTimedOut) {
+        // The settle fallback fires in any AF state: a low-contrast scene can leave CAF in
+        // PASSIVE_SCAN or PASSIVE_UNFOCUSED, and the hold must still engage there.
+        if (afLockStartDue(state, settleTimedOut = now - afLockEligibleAtMs >= AF_LOCK_RESULT_TIMEOUT_MS)) {
             submitAutofocusTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START)
         }
+    }
+
+    /** Video on the shared session only: stills need the camera library to own the request. */
+    private fun afFollowAllowed(state: CameraState): Boolean =
+        state.activeMode.captureType == CameraCaptureType.Video && !usesPreparedRecorder(state)
+
+    private fun afFollowEligible(state: CameraState): Boolean {
+        // Off. Measured on the S25, 9 Dec 2026: once autofocus is off the camera stops updating its
+        // focus target (one value for 17 s while the scene changed), so the lens parked on stale planes.
+        if (!AF_FOLLOW_ENABLED) return false
+        if (!afFollowAllowed(state) || preparedRecorder.ownsCamera || manualFocusRequestFor(state) != null) return false
+        if (cam2Session == null || cam2Surfaces.isEmpty() || camera == null) return false
+        if (vendorFocusTargetKey == null || lastObservedVendorLensPos == null) return false
+        val capability = selectedFocusCapability(state) ?: return false
+        if (!capability.supportsManualFocus || capability in afFollowUnavailable) return false
+        val calibration = lensCalibration(capability)
+        return calibration.fit != null && calibration.travel != null
+    }
+
+    /**
+     * Take the lens from the camera exactly where it stands and ease it toward the camera's own
+     * focus target from then on. Runs on the camera request thread.
+     */
+    private fun startAutofocusFollow(reason: String): Boolean {
+        val state = latestState
+        if (!afFollowEligible(state)) return false
+        val boundCamera = camera ?: return false
+        val capability = selectedFocusCapability(state) ?: return false
+        val travel = lensCalibration(capability).travel ?: return false
+        val seed = (actuatorDiopters(capability) ?: return false).coerceIn(0.0, travel.near.toDouble())
+        afSearchGen++
+        afPullActive = false
+        afLocked = false
+        afLockPending = false
+        afTracking = false
+        afHoldStartedAtMs = 0L
+        afHoldSharpness = null
+        afSharpnessLossSamples = 0
+        afFollower.reset(seed)
+        afHoldDiopters = seed.toFloat()
+        afFollowCapability = capability
+        afFollowLastTargetAtMs = SystemClock.elapsedRealtime()
+        afFollowResultsWithoutTarget = 0
+        afFollowLastStepNs = 0L
+        afFollowSpeedState = null
+        afFollowActive = true
+        nativeFocusActive = true
+        if (!submitNativeRepeatingRequest(state, boundCamera)) {
+            stopAutofocusFollow("request refused", unavailable = true)
+            return false
+        }
+        DiveLog.d(TAG, "Autofocus: eased follow from ${"%.2f".format(seed)} dpt ($reason)")
+        return true
+    }
+
+    /** Hand focus back to the camera's own continuous autofocus. Runs on the camera request thread. */
+    private fun stopAutofocusFollow(reason: String, unavailable: Boolean = false) {
+        if (!afFollowActive) return
+        if (unavailable) afFollowCapability?.let { afFollowUnavailable.add(it) }
+        afFollowActive = false
+        afFollowCapability = null
+        nativeZoomOverride = null
+        DiveLog.d(TAG, "Autofocus: eased follow ended ($reason)")
+        if (manualFocusRequestFor(latestState) != null) return
+        afHoldDiopters = null
+        afTracking = true
+        afLockEligibleAtMs = SystemClock.elapsedRealtime() + AF_LOCK_SETTLE_MS
+        if (camera != null) applySessionState(latestState, force = true)
+    }
+
+    /** One capture result while the eased follow owns the lens: read the target, move the lens a step. */
+    private fun observeAutofocusFollow(result: TotalCaptureResult) {
+        val state = latestState
+        val capability = afFollowCapability
+        if (capability == null || !afFollowAllowed(state) || manualFocusRequestFor(state) != null ||
+            selectedFocusCapability(state) != capability
+        ) {
+            stopAutofocusFollow("focus source changed")
+            return
+        }
+        val calibration = lensCalibration(capability)
+        val fit = calibration.fit
+        val travel = calibration.travel
+        if (fit == null || travel == null || fit.first == 0.0) {
+            stopAutofocusFollow("no lens calibration")
+            return
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val data = vendorFocusTargetKey?.let { key -> runCatching { result.get(key) }.getOrNull() }
+        var measured = Double.NaN
+        if (data != null && data.size > 2 && data[2] > 0 && capability.vendorFocusLensRange?.contains(data[1]) != false) {
+            measured = (data[1] - fit.second) / fit.first
+            afFollowLastTargetAtMs = nowMs
+            afFollowResultsWithoutTarget = 0
+        } else if (++afFollowResultsWithoutTarget >= AF_FOLLOW_TARGET_TIMEOUT_RESULTS &&
+            nowMs - afFollowLastTargetAtMs > AF_FOLLOW_TARGET_TIMEOUT_MS
+        ) {
+            stopAutofocusFollow("camera reports no focus target", unavailable = true)
+            return
+        }
+        val stampNs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val previousNs = afFollowLastStepNs
+        if (previousNs != 0L && stampNs <= previousNs) return
+        afFollowLastStepNs = stampNs
+        val dt = if (previousNs == 0L) 0.0 else (stampNs - previousNs) / 1e9
+        val near = travel.near.toDouble()
+        if (afFollowSpeedState !== state) {
+            // The ramp settings are the diver's: read them once per state, not once per frame.
+            afFollowSpeedState = state
+            val key = manualFocusSettingKey(state)
+            fun speed(inward: Boolean): Double {
+                val level = key?.let { CameraCatalog.focusRampLevel(state, it, inward = inward) } ?: 60
+                return near * 1000.0 / rampDurationForLevel(level)
+            }
+            afFollowSpeedNearer = speed(true)
+            afFollowSpeedFarther = speed(false)
+        }
+        val maxSpeed = if (afFollower.towardNear) afFollowSpeedNearer else afFollowSpeedFarther
+        val command = afFollower.step(measured, dt, maxSpeed, near, travel.far.toDouble())?.toFloat() ?: return
+        afHoldDiopters = command
+        if (!commandFocusDistance(command)) camera?.let { submitNativeRepeatingRequest(state, it) }
     }
 
     /** Generation counter so a new search or a manual input cancels one in flight. */
@@ -3349,7 +3763,7 @@ class CameraRuntimeController(
         afSharpnessLossSamples = 0
         afTracking = false
         camera?.let { submitNativeRepeatingRequest(latestState, it) }
-        Log.d(
+        DiveLog.d(
             TAG,
             "Autofocus: held at ${"%.2f".format(landed)} dpt (dial ${"%.2f".format(bestValue)}, $reason)",
         )
@@ -3360,6 +3774,16 @@ class CameraRuntimeController(
 
     /** The value an in-flight glide is racking toward; null when no glide is running. */
     @Volatile private var focusSlewTarget: String? = null
+
+    /** The part of an AF->manual seed offset still to decay at one tick's dial value. */
+    private class FocusSlewResidual(val gen: Int, val dial: Double, val diopters: Double)
+
+    /** Set only while a pull that started beyond calibrated infinity is running. */
+    @Volatile private var focusSlewResidual: FocusSlewResidual? = null
+
+    /** The running pull's residual for this dial value; 0 when none applies. */
+    private fun focusSlewResidualFor(dial: Double): Double =
+        focusSlewResidual?.takeIf { it.gen == focusSlewGen && it.dial == dial }?.diopters ?: 0.0
 
     /** The lens's last reported plane, for seeding the AF→manual glide. */
     @Volatile private var lastObservedFocusDiopters: Float? = null
@@ -3482,7 +3906,7 @@ class CameraRuntimeController(
             )
         }.sortedBy { it.kelvin }
         return points.takeIf { it.size >= 2 }?.also {
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "WB calibration loaded: ${it.size} measured points " +
                     "${it.first().kelvin.toInt()}K..${it.last().kelvin.toInt()}K",
@@ -3571,7 +3995,7 @@ class CameraRuntimeController(
                 )
             }
             if (awbCurve.isNotEmpty()) {
-                Log.i(TAG, "AWB curve loaded: ${awbCurve.size} buckets ${awbCurve.keys.min()}K..${awbCurve.keys.max()}K")
+                DiveLog.i(TAG, "AWB curve loaded: ${awbCurve.size} buckets ${awbCurve.keys.min()}K..${awbCurve.keys.max()}K")
             }
         }
     }
@@ -3686,21 +4110,22 @@ class CameraRuntimeController(
         // AF -> manual: seed the glide from where the lens ACTUALLY is (last observed
         // diopters, linearly normalised), so manual focus picks up from AF's plane instead
         // of jumping from wherever the value happened to sit before AF took over.
-        val fromNum = lensFocusApplied?.toDoubleOrNull()
+        val appliedNum = lensFocusApplied?.toDoubleOrNull()
+        var seedOffset = 0.0
+        val fromNum = appliedNum
             ?: if (toNum != null) {
                 run {
                     // Where the lens actually IS, inverted through the same linear law, so
                     // leaving AF glides from the plane AF chose instead of jumping.
                     val capability = selectedFocusCapability(cameraState)
-                    val range = capability?.vendorFocusLensRange?.takeIf { it.last > it.first }
-                    @Suppress("UNUSED_EXPRESSION")
-                    range
+                    val travel = capability?.let { lensCalibration(it).travel }
                     // Actuator first — it is exact and never saturates. The reported distance is
                     // only a fallback for hardware that publishes no calibration table.
-                    capability?.let { dialValueForCurrentLens(it) }
-                        ?: lastObservedFocusDiopters?.let { fd ->
-                            capability?.let { lensCalibration(it).travel }?.dial(fd.toDouble())
-                        }
+                    val seed = capability?.let { actuatorDiopters(it) } ?: lastObservedFocusDiopters?.toDouble()
+                    // AF can park the glass beyond a measured infinity, where dial() clamps to
+                    // 1.0. The pull then starts at the glass and decays that difference to zero.
+                    if (seed != null && travel != null) seedOffset = travel.seedOffset(seed)
+                    seed?.let { travel?.dial(it) }
                 }
             } else {
                 null
@@ -3728,8 +4153,11 @@ class CameraRuntimeController(
         // the diver's hand.
         val fromAf = lensFocusApplied == null || lensFocusApplied == "AF"
         val cinematic = (fromAf != (target == "AF")) || cinematicPull
+        // A retarget mid-pull starts from the plane actually commanded, residual included.
+        val startOffset = if (appliedNum != null) focusSlewResidualFor(appliedNum) else seedOffset
+        // A seed offset is a jump in its own right, however close the two dial values are.
         if (key == null || target == null || fromNum == null || toNum == null ||
-            !cinematic || kotlin.math.abs(toNum - fromNum) <= GLIDE_MIN_JUMP
+            !cinematic || (kotlin.math.abs(toNum - fromNum) <= GLIDE_MIN_JUMP && startOffset == 0.0)
         ) {
             focusSlewGen++
             focusSlewTarget = null
@@ -3749,21 +4177,25 @@ class CameraRuntimeController(
         // The pace is the diver's to choose, and separately per direction: Inward Focus Ramp
         // governs far-to-near, Outward Focus Ramp near-to-far, each 1 (slowest) to 100
         // (fastest). Interruptible throughout: turning the wheel retargets the pull mid-flight.
-        val dialSpan = kotlin.math.abs(toNum - fromNum)
-        val inward = toNum < fromNum
+        val rampCapability = selectedFocusCapability(cameraState)
+        val travel = rampCapability?.let { lensCalibration(it).travel }
+        // The seed offset is optical travel too: expressed in dial units it paces like the rest.
+        val dialSpan = kotlin.math.abs(toNum - fromNum) +
+            (travel?.let { kotlin.math.abs(startOffset) / it.near } ?: 0.0)
+        // A negative offset means the glass sits beyond infinity, so the pull moves nearer.
+        val inward = toNum < fromNum || startOffset < 0.0
         val level = CameraCatalog.focusRampLevel(cameraState, key, inward)
         val fullRackMs = rampDurationForLevel(level)
         val durationMs = (dialSpan * fullRackMs).toLong().coerceIn(MIN_RACK_MS, fullRackMs)
         // Paced by the CLOCK rather than by counting ticks: a tick's work is never free, so
         // accumulating a fixed step per tick ran every ramp slower than the chosen rate.
         val startedAtMs = SystemClock.elapsedRealtime()
-        val rampCapability = selectedFocusCapability(cameraState)
-        val travel = rampCapability?.let { lensCalibration(it).travel }
 
         fun stepAt() {
             if (gen != focusSlewGen) return
             val elapsed = (SystemClock.elapsedRealtime() - startedAtMs).toDouble()
             if (elapsed >= durationMs || travel == null) {
+                focusSlewResidual = null
                 lensFocusApplied = target
                 focusSlewTarget = null
                 cinematicPull = false
@@ -3771,10 +4203,15 @@ class CameraRuntimeController(
                 applySessionState(base.copy(settingValues = base.settingValues + (key to target)))
                 return
             }
-            val value = fromNum + (toNum - fromNum) * (elapsed / durationMs)
+            val fraction = elapsed / durationMs
+            val value = fromNum + (toNum - fromNum) * fraction
             val label = String.format(java.util.Locale.US, "%.4f", value)
             lensFocusApplied = label
-            val diopters = travel.diopters(value)
+            // Linear decay to zero at arrival. Published with this tick's dial value so a hold
+            // or wheel write of the same value, and every manualFocusRequestFor, carries it too.
+            val residual = startOffset * (1.0 - fraction)
+            if (startOffset != 0.0) focusSlewResidual = FocusSlewResidual(gen, label.toDouble(), residual)
+            val diopters = travel.diopters(value, residual)
             if (!commandFocusDistance(diopters)) {
                 val base = latestState
                 applySessionState(base.copy(settingValues = base.settingValues + (key to label)))
@@ -3818,6 +4255,55 @@ class CameraRuntimeController(
         }
     }
 
+    /** Turns CameraX's HDR GL workaround off for this bind only, or back on. Main thread, before bind. */
+    @android.annotation.SuppressLint("RestrictedApi")
+    private fun applyHdrEncoderRoute(direct: Boolean) {
+        val holder = androidx.camera.core.impl.QuirkSettingsHolder.instance()
+        // Force-disabling one quirk keeps every other quirk at its device default.
+        val wanted = if (direct) {
+            androidx.camera.core.impl.QuirkSettings.withQuirksForceDisabled(
+                setOf<Class<out androidx.camera.core.impl.Quirk>>(
+                    androidx.camera.video.internal.compat.quirk.HdrRepeatingRequestFailureQuirk::class.java,
+                ),
+            )
+        } else androidx.camera.core.impl.QuirkSettingsHolder.DEFAULT
+        if (holder.get() == wanted) return
+        holder.set(wanted)
+        DiveLog.i(TAG, "HDR encoder route: ${if (direct) "direct" else "CameraX default"}")
+    }
+
+    /** The graph these flags described is gone: nothing is judged or written on its behalf. */
+    private fun clearDirectHdrBinding() {
+        boundDirectHdrEncoder = false
+        boundSamsungRecording = null
+        directHdrBindUnproven = false
+        directHdrStallRecoveryPending = false
+    }
+
+    /** When the bound graph's live preview last showed a frame (elapsedRealtime, 0 = never). */
+    private fun previewHeartbeatAtMs(): Long =
+        if (boundPreviewUsesEffect) focusPeakingProcessor?.lastDrawSuccessAtMs ?: 0L else lastDirectFrameAtMs
+
+    private fun noteDirectHdrFailure(reason: String) {
+        if (directHdrFirmware.markFailed()) {
+            Log.w(TAG, "Direct HDR recording failed ($reason); CameraX GL workaround kept for ${Build.FINGERPRINT}")
+            CameraPipelineTelemetry.recordBindWarning("direct HDR failed: $reason")
+        }
+    }
+
+    /**
+     * Both camera outputs silent after the deadline, on a preview that was live when the take began:
+     * starting the take stopped the repeating request, the failure the workaround guards.
+     */
+    private fun checkDirectHdrTake(take: Recording?) {
+        if (take == null || activeRecording !== take || !boundDirectHdrEncoder) return
+        if (!DirectHdrPolicy.takeStalled(directHdrTakeCleared, previewHeartbeatAtMs(), SystemClock.elapsedRealtime(), PREVIEW_HEARTBEAT_FRESH_MS)) return
+        noteDirectHdrFailure("no frame ${DIRECT_HDR_FIRST_FRAME_DEADLINE_MS} ms after record start")
+        directHdrStallRecoveryPending = true
+        reportRuntimeFailure("HDR recording failed: the camera delivered no frames. Press record again.")
+        onCameraCommand?.invoke(CameraCommand.StopVideoRecording) ?: stopVideoRecording()
+    }
+
     /** A camera request is never allowed to disappear into Logcat while the UI implies success. */
     private fun reportRuntimeFailure(message: String) {
         CameraPipelineTelemetry.recordRuntimeFailure(message)
@@ -3836,7 +4322,7 @@ class CameraRuntimeController(
     ) {
         if (cameraNeedsCooling()) return
         if (!cameraInitializationComplete) {
-            Log.d(TAG, "bindCamera: deferred until camera initialization completes")
+            DiveLog.d(TAG, "bindCamera: deferred until camera initialization completes")
             return
         }
         val provider = cameraProvider ?: return
@@ -3849,6 +4335,8 @@ class CameraRuntimeController(
         if (preparedRecorder.ownsCamera) {
             if (preparedRecorder.isBusy || recordingSegmentFinalizingForReview) return
             if (!continuityPrepared && deferForPreviewContinuity()) return
+            if (awaitPreparedFirstFrame()) return
+            cancelPreparedFirstFrameWait()
             preparedRecorder.release()
         }
         cancelPresentedGraphTransition()
@@ -3961,16 +4449,29 @@ class CameraRuntimeController(
             SamsungPortraitBokeh.resolve(provider, extensionsManager, baseSelector, requestedZoomRatio(lensLabel).toFloat(),
                 activeLensProfile?.physicalCameraId?.takeUnless { it == selectedCameraId })
         } else null
+        vendorPortrait?.let { resolved ->
+            resolvedBokehByLens[lensLabel] = resolved
+            DiveLog.i(TAG, "Samsung BOKEH EV lens=$lensLabel range=${resolved.evIndexRange ?: "unsupported"} step=${resolved.evStep}")
+        }
         val selector = vendorPortrait?.selector ?: baseSelector
         val previewEffectCompatible = graphStillCaptureOutput == StillCaptureOutput.Jpeg && vendorPortrait == null
-        // These modes have no live shader controls. At native viewfinder rates the camera
-        // can feed PreviewView directly, avoiding a full-frame GPU copy for every buffer.
-        val plainPreview = when (latestState.activeMode) {
-            CameraModeId.Food, CameraModeId.Night, CameraModeId.Panorama -> true
-            CameraModeId.Video -> (CameraCatalog.captureFrameRateFps(selectedFrameRate) ?: 30) <= 30
-            else -> false
-        } && currentValue(latestState, ".focus_peaking") == null &&
-            currentValue(latestState, ".exposure_display") == null
+        val dedicatedVideoPreview = previewEffectCompatible && !detachedVideoRecorderArmed &&
+            (latestState.activeMode == CameraModeId.ProVideo || latestState.activeMode == CameraModeId.Video) &&
+            selectedCaptureResolution == "UHD 4K" && CameraCatalog.captureFrameRateFps(selectedFrameRate) == 60
+        val surfaceViewPreview = cameraXPreviewUsesSurfaceView(
+            vendorPortrait = vendorPortrait != null,
+            detachedRecorderArmed = detachedVideoRecorderArmed,
+            dedicatedVideoPreview = dedicatedVideoPreview,
+        )
+        // Graphs with no live shader control feed PreviewView directly where that avoids work: a
+        // full-frame GPU copy for every buffer (see previewShaderRequired).
+        val plainPreview = !previewShaderRequired(
+            latestState.activeMode,
+            exposesAssistSetting = currentValue(latestState, ".focus_peaking") != null ||
+                currentValue(latestState, ".exposure_display") != null,
+            captureFps = CameraCatalog.captureFrameRateFps(selectedFrameRate) ?: 30,
+            surfaceViewPreview = surfaceViewPreview,
+        )
         // Note: vendor HDR extension (ExtensionMode.HDR) is intentionally NOT used.
         // It blocks Camera2 interop, preventing manual focus/ISO/shutter from working.
         // HDR is applied via Camera2 SCENE_MODE_HDR in applyCamera2Options instead.
@@ -3990,7 +4491,7 @@ class CameraRuntimeController(
         } else {
             null
         }
-        Log.d(
+        DiveLog.d(
             TAG,
             "bindCamera: lens=${selectedLensValue(latestState)} cameraId=$selectedCameraId physical=$physicalCameraId minFocus=$deviceMinFocusDistance manual=$isManualFocus transport=${manualFocusRequest?.transport}",
         )
@@ -3999,6 +4500,14 @@ class CameraRuntimeController(
         // one-shot AF sequence then owns focus until the dial leaves 0.00.
         boundMacroStop = false
         val previewBuilder = Preview.Builder()
+        if (dedicatedVideoPreview && Build.MODEL.startsWith("SM-S931", ignoreCase = true) &&
+            (desiredAspectRatio == "16:9" || desiredAspectRatio == "Full")) {
+            previewBuilder.setResolutionSelector(ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                .build())
+        }
         // Keep the display/assist surface SDR while HDR is encoded on its own 10-bit surface.
         if (desiredHdrLogMode == "HDR") previewBuilder.setDynamicRange(DynamicRange.SDR)
         if (currentValue(latestState, ".super_steady") == "On") {
@@ -4114,7 +4623,7 @@ class CameraRuntimeController(
             boundMacroStop = false
             lastAppliedFlash = null
             focusRampBuilder = null
-            Log.d(
+            DiveLog.d(
                 TAG,
                 "bindCamera: AF_MODE_OFF + diopters=${manualFocusRequest?.diopters} vendorLensPos=${manualFocusRequest?.vendorLensPosition} set at bind time via Extender",
             )
@@ -4128,23 +4637,29 @@ class CameraRuntimeController(
             Camera2Interop.Extender(analysisBuilder).setSessionCaptureCallback(bindingSessionCaptureCallback)
         }
 
-        val dedicatedVideoPreview = previewEffectCompatible && !detachedVideoRecorderArmed &&
-            (latestState.activeMode == CameraModeId.ProVideo || latestState.activeMode == CameraModeId.Video) &&
-            selectedCaptureResolution == "UHD 4K" && CameraCatalog.captureFrameRateFps(selectedFrameRate) == 60
+        // A dedicated UHD 60 fps graph is never plain (Video above 30 fps and Pro Video keep the
+        // effect), so below API 34 it keeps the GL-paced SurfaceView it always had.
+        val previewUsesEffect = previewEffectCompatible && !plainPreview
         val target = previewSurface.select(
-            if (dedicatedVideoPreview) PreviewView.ImplementationMode.PERFORMANCE else PreviewView.ImplementationMode.COMPATIBLE,
+            if (surfaceViewPreview) PreviewView.ImplementationMode.PERFORMANCE else PreviewView.ImplementationMode.COMPATIBLE,
         )
+        // Effect graphs report presentation from their GL swap; a direct SurfaceView graph has
+        // only the Camera2 session callback (TextureView graphs keep the frame listener below).
+        lastDirectFrameAtMs = 0L
+        directCaptureHeartbeat = previewEffectCompatible
+        directPresentationTarget = target.takeIf { surfaceViewPreview && !previewUsesEffect }
         var previewRequestGeneration = 0L
         val preview = previewBuilder.build()
             .also { useCase ->
-                useCase.setSurfaceProvider { request ->
+                val provider = Preview.SurfaceProvider { request ->
                     if (bindGeneration != cameraBindGeneration || previewView !== previewSurface) {
                         request.willNotProvideSurface()
-                        return@setSurfaceProvider
+                        return@SurfaceProvider
                     }
                     val requestGeneration = ++previewRequestGeneration
                     target.surfaceProvider.onSurfaceRequested(request)
-                    if (!dedicatedVideoPreview) {
+                    // setFrameUpdateListener throws on a PERFORMANCE PreviewView.
+                    if (!surfaceViewPreview) {
                         var presented = false
                         val mainExecutor = ContextCompat.getMainExecutor(context)
                         // TextureView delivers frame updates on the UI thread. Plain previews
@@ -4165,7 +4680,7 @@ class CameraRuntimeController(
                                 presented = true
                                 // TextureView has consumed this replacement's actual frame. StreamState
                                 // can remain STREAMING across replacement, so an IDLE edge is not required.
-                                Log.i(TAG, "CameraX preview presented: bind=$bindGeneration request=$requestGeneration")
+                                DiveLog.i(TAG, "CameraX preview presented: bind=$bindGeneration request=$requestGeneration")
                                 // RAW/Ultra HDR preview bypasses the GL processor, which normally
                                 // supplies this generation marker. Without it every subsequent
                                 // lens/focus graph change waits forever for an already visible frame.
@@ -4175,6 +4690,11 @@ class CameraRuntimeController(
                         }
                     }
                 }
+                useCase.setSurfaceProvider(provider)
+                // API 34+ only: below 34 the dedicated UHD 60 fps SurfaceView graph resumes exactly as it always has.
+                stoppedPreviewRefresh = if (surfaceViewPreview && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    StoppedPreviewRefresh(bindGeneration, useCase, provider, target)
+                } else null
             }
         // Use ResolutionSelector for better resolution support including high-res modes
         val targetSize = when {
@@ -4204,11 +4724,13 @@ class CameraRuntimeController(
 
         val capture = imageCaptureBuilder.build()
         val analysis = analysisBuilder.build().also { it ->
-            // A do-nothing analyzer, kept for one reason: an ImageAnalysis with no analyzer
-            // stays INACTIVE and contributes nothing to the repeating request, so its
-            // interop capture callback never fires. Active, it is the pipeline's per-frame
-            // telemetry tap — the live lens position that seeds the AF handoff comes from
-            // here. The frame itself is closed immediately; nothing is read or retained.
+            // The analysis stream stays bound wherever the camera allows it: an ImageAnalysis
+            // with no analyzer would be INACTIVE, contribute nothing to the repeating request
+            // and silence its interop capture callback (the live lens position that seeds the
+            // AF handoff). Its frames feed the per-frame consumers below — the pointing
+            // recognizer, cinematic AE, panorama, portrait, the preview heartbeat and the
+            // underwater WB estimator — each on its own cadence. A frame nobody consumes is
+            // closed immediately; nothing is retained.
             it.setAnalyzer(focusAssistExecutor) { image ->
                 val now = SystemClock.elapsedRealtime()
                 if (!previewEffectCompatible) {
@@ -4311,7 +4833,8 @@ class CameraRuntimeController(
                     }
                 }
                 val callback = onPointingGesture
-                if (!latestState.recording && !panoramaMode && callback != null) {
+                if (!latestState.recording && !panoramaMode && callback != null &&
+                    CameraCatalog.pointingGestureArmed(latestState)) {
                     gestureRecognizer().analyze(image, frontCamera = boundLensFacing == CameraSelector.LENS_FACING_FRONT)
                 } else {
                     image.close()
@@ -4348,7 +4871,7 @@ class CameraRuntimeController(
             object : CameraEffect(IMAGE_CAPTURE, recordingFinalizeExecutor, processor,
                 { error -> Log.e(TAG, "Portrait capture processing failed", error) }) {}
         }
-        val effect = if (previewEffectCompatible && !plainPreview) {
+        val effect = if (previewUsesEffect) {
             val processor = focusPeakingProcessor
                 ?: FocusPeakingSurfaceProcessor(ContextCompat.getMainExecutor(context), portraitPhotoPreview ?: portraitFrameShader).also {
                     focusPeakingProcessor = it
@@ -4356,11 +4879,14 @@ class CameraRuntimeController(
             processor.peakingEnabled = focusAssistEnabled
             processor.reduceViewfinderLoad = reduceViewfinderLoad
             processor.exposureAssistMode = exposureAssistMode(latestState)
-            val firstFrame: (() -> Unit)? = if (dedicatedVideoPreview) {
+            // A SurfaceView has no frame listener: the processor's first successful swap is the
+            // presented signal. TextureView effect graphs keep their frame listener.
+            val firstFrame: (() -> Unit)? = if (surfaceViewPreview) {
                 {
                     // Leave the transition cover in place until EGL queues the new image.
                     target.postOnAnimation {
                         if (bindGeneration == cameraBindGeneration && previewView?.target === target) {
+                            DiveLog.i(TAG, "CameraX effect preview presented: bind=$bindGeneration")
                             onPreviewPresented?.invoke()
                         }
                     }
@@ -4381,13 +4907,14 @@ class CameraRuntimeController(
                     "Timed out disconnecting preview effect before $desiredCaptureFormat bind",
                 )
             }
-            Log.i(TAG, "Direct PreviewView graph for ${latestState.activeMode} ($desiredCaptureFormat)")
+            DiveLog.i(TAG, "Direct PreviewView graph for ${latestState.activeMode} ($desiredCaptureFormat)")
             null
         }
 
         // Real video: a Recorder-backed VideoCapture rides in the same group. Highest
         // quality the device offers, falling down the ladder rather than failing the bind.
         val recorderBuilder = Recorder.Builder()
+            .setExecutor(cameraXRecorderExecutor)
             .setQualitySelector(
                 videoQualitySelector(desiredResolution),
             )
@@ -4397,12 +4924,25 @@ class CameraRuntimeController(
         if (desiredResolution == "QHD" && selectedGraphCameraInfo != null) {
             recorderBuilder.setVideoCapabilitiesSource(qhdProfileSource(selectedGraphCameraInfo))
         }
-        VideoDynamicRangePolicy.targetVideoBitrate(desiredHdrLogMode)?.let { bitrate ->
-            recorderBuilder.setTargetVideoEncodingBitRate(bitrate)
+        val recorderFormat = cameraXRecorderFormat(latestState, desiredResolution)
+        // Auto (null) keeps CameraX's profile-derived bit rate, exactly as the legacy app recorded.
+        // LOG keeps its native-class target; otherwise the diver's Video bitrate, clamped to the
+        // encoder for this codec, size and rate.
+        val logRecorderBitrate = VideoDynamicRangePolicy.targetVideoBitrate(desiredHdrLogMode)
+        val explicitRecorderBitrate = if (logRecorderBitrate == null) cameraXVideoBitrateBps(latestState, recorderFormat) else null
+        // Owner decision (3 Dec 2026): Auto at UHD 50/60 fps in HEVC targets the 120 Mbit/s Samsung
+        // Camera records; every other size, rate and codec keeps the profile-derived Auto rate.
+        val autoUhdHevcBitrate = UHD_HIGH_RATE_HEVC_AUTO_BITRATE_BPS.takeIf {
+            logRecorderBitrate == null && explicitRecorderBitrate == null &&
+                recorderFormat.mime == MediaFormat.MIMETYPE_VIDEO_HEVC && isUhdHighRate(recorderFormat.size, recorderFormat.fps)
         }
+        val recorderBitrate = logRecorderBitrate ?: explicitRecorderBitrate ?: autoUhdHevcBitrate
+        recorderBitrate?.let { recorderBuilder.setTargetVideoEncodingBitRate(it) }
+        DiveRecorderEncoder.holdRequestedBitrate(recorderBuilder)
+        boundRecorderVideoBitrateBps = recorderBitrate
+        noteVideoBitrateLimit(recorderFormat.mime, recorderFormat.size, recorderFormat.fps, explicitRecorderBitrate)
         if (desiredHdrLogMode != "HDR" && desiredHdrLogMode != "LOG") {
-            val hevc = currentValue(latestState, ".video_format")?.startsWith("HEVC") == true
-            recorderBuilder.setVideoMimeType(if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC)
+            recorderBuilder.setVideoMimeType(recorderFormat.mime)
         }
         val recorder = recorderBuilder.build()
         val supportedDynamicRanges = if (desiredHdrLogMode == "LOG" || desiredHdrLogMode == "HDR") {
@@ -4425,6 +4965,7 @@ class CameraRuntimeController(
         )
         val videoBuilder = VideoCapture.Builder(recorder)
             .setDynamicRange(requestedDynamicRange)
+        var recordingFps: Int? = null
         if (!detachedVideoRecorderArmed && latestState.activeMode in setOf(
                 com.mobiledivecontrol.core.CameraModeId.Video, com.mobiledivecontrol.core.CameraModeId.ProVideo)) {
             CameraCatalog.captureFrameRateFps(selectedFrameRate)?.let { fps ->
@@ -4434,6 +4975,7 @@ class CameraRuntimeController(
                     CameraControls.selectFpsRange(ranges, fps, variable = true)?.takeIf { it.upper == fps }
                 } else null
                 videoBuilder.setTargetFrameRate(target ?: android.util.Range(fps, fps))
+                recordingFps = fps
             }
         }
         // In the maximum-information graph VideoCapture replaces ImageAnalysis as the
@@ -4461,8 +5003,37 @@ class CameraRuntimeController(
             }
         }
         videoInterop.setSessionCaptureCallback(bindingSessionCaptureCallback)
+        // Only an uncropped 16:9 HLG video leaves CameraX's GL node; every other graph keeps the
+        // workaround exactly as before. Samsung's HAL paces an encoder-fed stream from its
+        // recording keys, so the direct route also needs one fixed rate to declare: Auto FPS
+        // varying it keeps the node (frameRateSessionKey makes that choice a new graph). The
+        // firmware record is read only for such a graph.
+        val directShape = DirectHdrPolicy.directShape(
+            allowed = DIRECT_HDR_DEVICE,
+            hlg10 = requestedDynamicRange == DynamicRange.HLG_10_BIT,
+            uncropped16x9Video = desiredAspectRatio == "16:9",
+        ) && !SamsungRecordingKeys.rejected && !directHdrFirmware.failed()
+        val directRecordingFps = DirectHdrPolicy.directRecordingFps(
+            shape = directShape,
+            fps = recordingFps,
+            variableRate = directShape && directHdrVariableRate(latestState),
+        )
+        val directHdrEncoder = directRecordingFps != null
+        // The SDR graph of the same shape declares its rate as well; Auto FPS varying the rate
+        // leaves it undeclared (frameRateSessionKey makes that choice a new graph here too).
+        val declaredSdrFps = DirectHdrPolicy.declaredSdrFps(
+            allowed = DECLARED_SDR_DEVICE && !SamsungRecordingKeys.rejected,
+            sdr = desiredHdrLogMode == "Off" && requestedDynamicRange == DynamicRange.SDR,
+            uncropped16x9Video = desiredAspectRatio == "16:9",
+            stabilized = desiredStabilizationMode != "Off",
+            fps = recordingFps,
+            variableRate = recordingFps?.let { autoFpsAllowsVariable(latestState, it) } == true,
+        )
+        val samsungRecording = directRecordingFps?.let { SamsungRecording(it, hlg = true) }
+            ?: declaredSdrFps?.let { SamsungRecording(it, hlg = false) }
+        samsungRecording?.let { SamsungRecordingKeys.write(UseCaseRequestSink(videoInterop), it) }
         val video = videoBuilder.build()
-        Log.i(TAG, "Video dynamic range=$requestedDynamicRange requestedMode=$desiredHdrLogMode")
+        DiveLog.i(TAG, "Video dynamic range=$requestedDynamicRange requestedMode=$desiredHdrLogMode")
         // Photo modes do not need an encoder surface. In particular, RAW+JPEG already asks
         // CameraX for two still outputs; retaining VideoCapture beside those outputs can exceed
         // the S24's guaranteed stream-combination budget and make the preview appear frozen.
@@ -4498,7 +5069,7 @@ class CameraRuntimeController(
             }.build()
         }
         if (maximumInformationLog) {
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Log maximum-information graph: Preview + HLG10 VideoCapture; " +
                     "still/8-bit analysis surfaces omitted",
@@ -4516,20 +5087,27 @@ class CameraRuntimeController(
         // point only after old SurfaceView cancellation callbacks have drained. Initial binds
         // and delayed CameraX retry binds have no live graph, so this is a harmless no-op there.
         provider.unbindAll()
+        // CameraX reads its quirks when VideoCapture builds its pipeline, so the route must be in
+        // place before the bind (CameraX initialisation resets it to the default).
+        clearDirectHdrBinding()
+        boundSamsungRecording = samsungRecording
+        applyHdrEncoderRoute(directHdrEncoder)
+        // The effect's presence is part of the shape: a shared preview/video effect changes the
+        // stream count CameraX has to fit.
+        val analysisBindShape = Triple(desiredGraphKey, latestState.activeMode, effect != null)
         var boundAnalysis = when {
             panoramaMode -> true
             photoMode -> detachedStillCaptureOutput == null && vendorPortrait?.supportsAnalysis != false
             else -> detachedVideoRecorderArmed || !maximumInformationLog
-        }
+        } && analysisBindShape !in analysisRejectedGraphs
         samsungPortrait = null
         appliedBokehPercent = null
-        appliedBokehExposure = null
         camera = try {
             if (directCamera2Recording) {
                 // CameraX remains an ordinary, fully-observable FHD/30 preview. The shutter swaps
                 // briefly to the matching direct recorder, which alone owns the constrained or
                 // vendor-advertised capture stream.
-                Log.i(
+                DiveLog.i(
                     TAG,
                     "Armed direct Camera2 capture: " +
                         "captureQuality=$selectedCaptureResolution captureFps=$selectedFrameRate " +
@@ -4572,6 +5150,11 @@ class CameraRuntimeController(
                     provider.bindToLifecycle(owner, selector, sessionConfig(false)).also {
                         boundAnalysis = false
                         Log.w(TAG, "Bound without ImageAnalysis: full use-case set over stream budget.")
+                        if (isDeterministicStreamCombinationRejection(error.message) &&
+                            analysisRejectedGraphs.add(analysisBindShape)
+                        ) {
+                            DiveLog.i(TAG, "Memoized analysis-less graph for ${latestState.activeMode}: $desiredGraphKey")
+                        }
                     }
                 } catch (reducedError: RuntimeException) {
                     CameraPipelineTelemetry.recordBindWarning(
@@ -4582,6 +5165,7 @@ class CameraRuntimeController(
                     imageCapture = null
                     imageAnalysis = null
                     videoCapture = null
+                    clearDirectHdrBinding()
                     scheduleCameraBindRecovery(owner, bindGeneration, reducedError)
                     return
                 }
@@ -4602,6 +5186,7 @@ class CameraRuntimeController(
                 imageCapture = null
                 imageAnalysis = null
                 videoCapture = null
+                clearDirectHdrBinding()
                 scheduleCameraBindRecovery(owner, bindGeneration, error)
                 return
             }
@@ -4650,6 +5235,8 @@ class CameraRuntimeController(
             "Requested $desiredResolution, but this camera combination bound $actualVideoSize. Choose a lower video size.")
         boundFrameRate = desiredFrameRate
         boundHdrLogMode = desiredHdrLogMode
+        boundDirectHdrEncoder = directHdrEncoder && videoCapture != null
+        if (videoCapture == null) boundSamsungRecording = null
         boundStabilizationMode = desiredStabilizationMode
         boundSuperSteadyRequested = desiredStabilizationMode == "SuperSteady"
         superSteadyUnconfirmedFrames = 0
@@ -4672,6 +5259,7 @@ class CameraRuntimeController(
         // connection cannot remain a silent, permanent freeze.
         resumeStreamCheckStartedAtMs = lastCameraBindCompletedAtMs
         if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            directHdrBindUnproven = boundDirectHdrEncoder
             scheduleResumeStreamCheck(owner)
         }
 
@@ -4701,25 +5289,46 @@ class CameraRuntimeController(
      * therefore leaves a convincing but false recording state until the user presses again. One
      * pending action is enough: bind completion consumes it at [bindCamera]'s success boundary.
      */
-    private fun prepareDeferredCaptureGraph(action: () -> Unit): Boolean {
+    private fun prepareDeferredCaptureGraph(awaitGraphTransition: Boolean = false, action: () -> Unit): Boolean {
         val startupNotReady = !cameraInitializationComplete || cameraProvider == null || camera == null
         val graphBinding = pendingCameraBindGraphKey != null || pendingCameraGraphBindAfterRelease != null
         val navigationDeferred = deferredNavigationGraphKey != null
-        if (!startupNotReady && !graphBinding && !navigationDeferred) return false
+        // A recording setting that replaces the graph (Video bitrate, format, size) may still be in
+        // its quiet period or waiting for the active graph to present. Recording now would start
+        // on the outgoing graph, which the pending transition then replaces mid-take.
+        val graphTransition = awaitGraphTransition && pendingPresentedGraphTransition != null &&
+            requiresCameraGraphReplacement(latestState)
+        if (!startupNotReady && !graphBinding && !navigationDeferred && !graphTransition) return false
         if (pendingCaptureActionAfterGraphBind != null) return true
         pendingCaptureActionAfterGraphBind = action
-        Log.i(
+        DiveLog.i(
             TAG,
             "Capture queued until camera ready: startup=$startupNotReady " +
-                "binding=$graphBinding deferredNavigation=$navigationDeferred",
+                "binding=$graphBinding deferredNavigation=$navigationDeferred graphTransition=$graphTransition",
         )
         if (navigationDeferred) deferredNavigationGraphKey = null
-        // During initial attach, its provider/extension callback already owns the first bind.
-        // Otherwise ensure an unexpectedly absent graph has a bind that can consume the action.
-        if (cameraInitializationComplete && cameraProvider != null && !graphBinding) {
+        // During initial attach, its provider/extension callback already owns the first bind, and a
+        // pending transition owns its own. Otherwise ensure an unexpectedly absent graph has a bind
+        // that can consume the action.
+        if (cameraInitializationComplete && cameraProvider != null && !graphBinding && !graphTransition) {
             bindCamera(force = true)
         }
         return true
+    }
+
+    /**
+     * A shutter queued behind a graph transition that the diver then reverted (a Video bitrate
+     * stepped away and back inside the quiet period, say) has no bind left to release it. The
+     * bound graph already matches the selection, so start it now. One null check per applyState.
+     */
+    private fun releaseCaptureQueuedBehindRevertedGraph() {
+        val action = pendingCaptureActionAfterGraphBind ?: return
+        if (camera == null || pendingPresentedGraphTransition != null || pendingCameraBindGraphKey != null ||
+            pendingCameraGraphBindAfterRelease != null || graphReplacementPresentationPending
+        ) return
+        pendingCaptureActionAfterGraphBind = null
+        DiveLog.i(TAG, "Queued capture released: the bound graph already matches the selection")
+        cameraRequestHandler.post(action)
     }
 
     private fun startVideoRecording() {
@@ -4728,28 +5337,30 @@ class CameraRuntimeController(
         if (latestState.activeMode in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion)) {
             val size = desiredResolutionValue(latestState)
             val fps = CameraCatalog.captureFrameRateFps(currentValue(latestState, ".frame_rate"))
-            val supported = selectedCameraInfoForCapabilities()?.let(::probeRecorderVideoCapabilities)
+            // Refuse only on evidence. Before camera information or this size's probe exists, the
+            // deferral below waits for the graph and runs this gate again.
+            val probed = selectedCameraInfoForCapabilities()?.let(::probeRecorderVideoCapabilities)
                 ?.frameRatesByResolution?.get(size).orEmpty()
-            if (fps !in supported) {
+            if (recordingRateRefused(probed, fps, latestState.activeMode == CameraModeId.SlowMotion)) {
                 onCameraCommand?.invoke(CameraCommand.StopVideoRecording)
                 reportRuntimeFailure("This lens cannot record $size at the selected frame rate.")
                 return
             }
         }
         if (usesPreparedRecorder(latestState)) {
-            val rate = CameraCatalog.captureFrameRateFps(currentValue(latestState, ".frame_rate"))
-            val profile = verifiedUhdProfile(latestState, rate)
-            val config = preparedRecorder.config
-            // The shutter can follow a settings change before the replacement recorder is ready.
-            val slowMotionMismatch = latestState.activeMode == CameraModeId.SlowMotion &&
-                (config?.highSpeedFps != rate || config?.size != highSpeedResolutionSize(desiredResolutionValue(latestState)) ||
-                    config?.recordAudio != (currentValue(latestState, ".audio_recording") != "Off"))
-            if (!preparedRecorder.isReady || config?.uhdProfile != profile || slowMotionMismatch) {
+            // The shutter can follow a settings change (frame rate, size, codec, audio, Video
+            // bitrate) before the replacement recorder is open, or while a bitrate change still
+            // coalesces. bindPreparedRecorder's own configuration decides: 48/100 fps Slow Motion
+            // binds its 60/120 fps source and a qualified UHD profile records its own rate.
+            val desired = desiredPreparedRecorderConfig(latestState)
+            if (!preparedRecorder.isReady ||
+                (desired != null && !preparedRecorderMatches(preparedRecorder.config, desired))
+            ) {
                 pendingCaptureActionAfterGraphBind = { startVideoRecording() }
                 bindPreparedRecorder()
                 return
             }
-        } else if (prepareDeferredCaptureGraph { startVideoRecording() }) return
+        } else if (prepareDeferredCaptureGraph(awaitGraphTransition = true) { startVideoRecording() }) return
         if (resolvedHdrLogMode(latestState) == "HDR" && !boundLogCaptureContractSatisfied && !usesPreparedRecorder(latestState)) {
             reportRuntimeFailure("HDR is unavailable for this lens, size and frame rate")
             return
@@ -4773,15 +5384,19 @@ class CameraRuntimeController(
             return
         }
         val startedAt = System.currentTimeMillis()
-        val sessionDirectory = File(
-            // Recording segments are temporary, but they are not disposable: CameraX must
-            // finalise them before preview/publish. Android may evict cacheDir files while a
-            // high-bitrate Log recording is still active, so keep them in the non-backed-up
-            // private files area and delete them explicitly when the session is finished.
-            context.noBackupFilesDir,
-            "recording-segments/session-$startedAt-${System.nanoTime()}",
-        )
-        if (!sessionDirectory.mkdirs() && !sessionDirectory.isDirectory) {
+        // Recording segments are temporary, but they are not disposable: CameraX must finalise
+        // them before preview/publish. Android may evict cacheDir files while a high-bitrate Log
+        // recording is still active, so keep them in a non-backed-up workspace and delete them
+        // explicitly when the session is finished. CameraX takes use the shared workspace, so Save
+        // renames a clip into the gallery instead of copying it; its folder was created ahead, off
+        // main. The prepared and 8K recorders keep the private one (see RecordingWorkspace).
+        val shared = !usesPreparedRecorder(latestState) && !isEightKSelection(latestState) &&
+            latestState.activeMode != CameraModeId.Hyperlapse
+        val sessionDirectory = (if (shared) RecordingWorkspace.nextSession(context, startedAt) else null) ?: RecordingWorkspace.claim(File(
+            if (shared) RecordingWorkspace.root(context) else context.noBackupFilesDir,
+            "$RECORDING_SEGMENTS_DIRECTORY/$RECORDING_SESSION_PREFIX$startedAt-${System.nanoTime()}",
+        ))
+        if (!sessionDirectory.isDirectory && !sessionDirectory.mkdirs()) {
             Log.e(TAG, "Could not create private recording workspace: $sessionDirectory")
             return
         }
@@ -4791,8 +5406,13 @@ class CameraRuntimeController(
         recordingSegmentFiles.clear()
         activeRecordingSegmentFile = null
         recordingReviewFile = null
+        // The encoder target is fixed for the whole take; the reducer also refuses changes meanwhile.
+        sessionRequestedVideoBitrateBps = requestedVideoBitrateBps(latestState)
         recordingSessionActive = true
+        RecordingRecovery.recordingActive = true
+        recordingClockSession = ++RecordingClock.session
         RecordingClock.reviewPlaybackSpeed.value = 1f
+        recordingNeedsCadenceExport = false
         completedRecordingDurationMs = 0L
         currentRecordingSegmentDurationMs = 0L
         pendingRecordingAction = null
@@ -4824,7 +5444,7 @@ class CameraRuntimeController(
             ?: return
         cameraRequestHandler.postDelayed({
             if (generation == recordingLimitGeneration && recordingSessionActive) {
-                Log.i(TAG, "Hyperlapse recording limit reached: ${limitMs / 60_000L}m")
+                DiveLog.i(TAG, "Hyperlapse recording limit reached: ${limitMs / 60_000L}m")
                 // The reducer owns `camera.recording`; stopping only the platform recorder left
                 // the HUD and shutter in a phantom recording state. Route the automatic stop
                 // through the same command path as the housing shutter.
@@ -4859,6 +5479,7 @@ class CameraRuntimeController(
     private fun startRecordingSegmentNow() {
         if (blockHotRecordingStart()) return
         if (activeRecording != null || directCamera2RecorderBusy()) return
+        logSegmentVideoBitrate()
         if (usesNativeLogRecorder(latestState)) {
             startPreparedSegment(highSpeed = false)
             return
@@ -4898,82 +5519,172 @@ class CameraRuntimeController(
         val playbackScale = if (captureFps != null && selectedPlaybackFps != null)
             captureToPlaybackTimestampScale(captureFps, selectedPlaybackFps) else 1.0
         val variablePlayback = kotlin.math.abs(playbackScale - 1.0) > 0.000_001
+        // Video Auto FPS lets AE lower the rate; every other CameraX take holds a fixed rate.
+        val fixedRateCapture = captureFps != null && !autoFpsAllowsVariable(latestState, captureFps)
         val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED && currentValue(latestState, ".audio_recording") == "On"
         val pending = capture.output.prepareRecording(context, options).apply {
             if (hasAudio) withAudioEnabled()
         }
-        activeRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+        directHdrTakeCleared = false
+        // Events arrive in order on the recorder thread. Status (one per encoded frame) is handled
+        // there; Finalize hops to main, after every earlier Status, so all main-confined
+        // recording state stays single-threaded. Start/Pause/Resume carry no work here.
+        activeRecording = pending.start(cameraXRecorderExecutor) { event ->
             when (event) {
                 is VideoRecordEvent.Status -> {
+                    if (!directHdrTakeCleared) directHdrTakeCleared = true
                     currentRecordingSegmentDurationMs =
                         event.recordingStats.recordedDurationNanos / 1_000_000L
-                    RecordingClock.durationMs.value =
-                        completedRecordingDurationMs + currentRecordingSegmentDurationMs
-                    RecordingClock.playbackDurationMs.value = RecordingClock.durationMs.value
+                    val totalMs = completedRecordingDurationMs + currentRecordingSegmentDurationMs
+                    // One Status per encoded frame; the badge prints whole seconds, so Compose
+                    // only hears about second boundaries (and the first value of a segment).
+                    // Snapshot state writes are legal from any thread.
+                    if (shouldPublishRecordingClock(RecordingClock.durationMs.value, totalMs)) {
+                        RecordingClock.durationMs.value = totalMs
+                        RecordingClock.playbackDurationMs.value = totalMs
+                    }
                 }
                 is VideoRecordEvent.Finalize -> {
-                    val reviewBoundary = recordingSegmentFinalizingForReview
-                    activeRecording = null
-                    if (activeRecordingSegmentFile == segmentFile) {
-                        activeRecordingSegmentFile = null
-                    }
+                    // Owner rule: an error never deletes a take that holds frames. CameraX writes
+                    // what it recorded before SOURCE_INACTIVE (Home, power key, eviction),
+                    // INSUFFICIENT_STORAGE and similar errors; that take continues as a normal
+                    // segment (retime, review, publish). Only an errored take's headers are read.
+                    val keepTake = !event.hasError() || segmentFile.holdsEncodedMedia()
+                    // CameraX's own byte count: main never stats the take (~75 us in shared storage).
+                    val hasData = keepTake && (event.hasError() || event.recordingStats.numBytesRecorded > 0L)
                     if (event.hasError()) {
-                        completeCameraXSegment(
-                            segmentFile = segmentFile,
-                            result = Result.failure(
-                                event.cause ?: IllegalStateException(
-                                    "Recording finalize error ${event.error}",
-                                ),
-                            ),
-                            durationMs = 0L,
-                            reviewBoundary = reviewBoundary,
-                        )
-                    } else {
-                        val finalizedDurationMs = maxOf(
-                            currentRecordingSegmentDurationMs,
-                            event.recordingStats.recordedDurationNanos / 1_000_000L,
-                        )
-                        if (variablePlayback && selectedPlaybackFps != null) {
-                            finalizeWithPlayback(segmentFile, finalizedDurationMs, playbackScale, selectedPlaybackFps) { file, duration ->
-                                completeCameraXSegment(file, Result.success(file), duration, reviewBoundary)
-                            }
-                        } else {
+                        Log.w(TAG, "Recording finalize error ${event.error}; keepingTake=$keepTake", event.cause)
+                    }
+                    cameraRequestHandler.post {
+                        val reviewBoundary = recordingSegmentFinalizingForReview
+                        activeRecording = null
+                        if (directHdrStallRecoveryPending) {
+                            // The stalled graph is still bound and its failure is recorded: the
+                            // rebuild keeps CameraX's workaround. Posted, so this take finishes first.
+                            directHdrStallRecoveryPending = false
+                            val stalledGeneration = cameraBindGeneration
+                            cameraRequestHandler.post { if (cameraBindGeneration == stalledGeneration) bindCamera(force = true) }
+                        } else if (directHdrBindUnproven) {
+                            // This take began before the graph's first health check, which skips a recording.
+                            lifecycleOwner?.let { scheduleResumeStreamCheck(it, RESUME_STREAM_RETRY_MS) }
+                        }
+                        if (activeRecordingSegmentFile == segmentFile) {
+                            activeRecordingSegmentFile = null
+                        }
+                        if (!keepTake) {
                             completeCameraXSegment(
                                 segmentFile = segmentFile,
-                                result = Result.success(segmentFile),
-                                durationMs = finalizedDurationMs,
+                                result = Result.failure(
+                                    event.cause ?: IllegalStateException(
+                                        "Recording finalize error ${event.error}",
+                                    ),
+                                ),
+                                durationMs = 0L,
                                 reviewBoundary = reviewBoundary,
                             )
+                        } else {
+                            val finalizedDurationMs = maxOf(
+                                currentRecordingSegmentDurationMs,
+                                event.recordingStats.recordedDurationNanos / 1_000_000L,
+                            )
+                            if (variablePlayback && captureFps != null && selectedPlaybackFps != null) {
+                                if (!reviewBoundary) parkUnsolicitedFinalize()
+                                finalizeWithPlayback(segmentFile, finalizedDurationMs, captureFps, selectedPlaybackFps,
+                                    fixedRate = fixedRateCapture, reportPlaybackDuration = true) { file, duration ->
+                                    // Still parked as a Stop: the unrequested end closes the session as
+                                    // before. A Pause or Delete chosen during the retime makes this take
+                                    // an ordinary review boundary.
+                                    completeCameraXSegment(file, Result.success(file), duration,
+                                        reviewBoundary || pendingRecordingAction != CameraCommand.StopVideoRecording, hasData)
+                                }
+                            } else {
+                                completeCameraXSegment(
+                                    segmentFile = segmentFile,
+                                    result = Result.success(segmentFile),
+                                    durationMs = finalizedDurationMs,
+                                    reviewBoundary = reviewBoundary,
+                                    hasData = hasData,
+                                )
+                            }
                         }
                     }
                 }
                 else -> Unit
             }
         }
+        // Only a preview that was live when the take began can show that starting it stopped the camera.
+        if (boundDirectHdrEncoder && !DirectHdrPolicy.heartbeatStale(
+                previewHeartbeatAtMs(), SystemClock.elapsedRealtime(), PREVIEW_HEARTBEAT_FRESH_MS)) {
+            val take = activeRecording
+            cameraRequestHandler.postDelayed({ checkDirectHdrTake(take) }, DIRECT_HDR_FIRST_FRAME_DEADLINE_MS)
+        }
         RecordingClock.paused.value = false
-        Log.i(
+        DiveLog.i(
             TAG,
             "Private recording segment started: $segmentFile audio=$hasAudio " +
                 "capture=${captureFps ?: "native"} playback=${selectedPlaybackFps ?: "native"}",
         )
     }
 
-    /** The captured clip stays available for review even if speed conversion runs out of space. */
+    /**
+     * Lands a finalized take on its playback rate; the captured clip stays available for review
+     * even if conversion fails. Fixed-rate silent capture gets an exact constant frame clock (in
+     * the MP4 tables when they allow it, else a lossless presentation-order remux). Fixed-rate
+     * capture with sound gives video and audio the same measured capture cadence, so the average
+     * lands on the selected rate in sync. Variable-rate capture (Video Auto FPS) and unreadable
+     * timing keep the nominal capture/playback ratio. One pass per take on the finalize executor
+     * after Stop or Pause; no live frame is touched.
+     */
     private fun finalizeWithPlayback(
         segmentFile: File,
         capturedDurationMs: Long,
-        timestampScale: Double,
+        captureFps: Int,
         playbackFrameRate: Double,
+        fixedRate: Boolean,
+        reportPlaybackDuration: Boolean,
+        slowMotionSourceFps: Int? = null,
         onComplete: (File, Long) -> Unit,
     ) {
         val output = File(segmentFile.parentFile, segmentFile.nameWithoutExtension + "-retimed.mp4")
         recordingFinalizeExecutor.execute {
-            val retimed = RecordingSessionMuxer.retime(context, segmentFile, output, timestampScale, playbackFrameRate)
+            val nominalScale = captureToPlaybackTimestampScale(captureFps, playbackFrameRate)
+            val timing = if (!fixedRate) null else SlowMotionMp4Clock.readVideoTiming(segmentFile)
+                .onFailure { Log.w(TAG, "Recorded frame timing unreadable; using the nominal playback clock", it) }
+                .getOrNull()
+            if (slowMotionSourceFps != null && timing != null) logSlowMotionSourceClock(slowMotionSourceFps, timing)
+            // Index only: the take keeps its bytes and gets new MP4 tables (audio, if any, is
+            // processed at the same speed and appended). A layout the editor does not know is left
+            // untouched and gets the lossless remux instead.
+            fun scaled(scale: Double): File = RecordingSessionMuxer.retimeInPlace(context, segmentFile, scale)
+                .recoverCatching { error ->
+                    DiveLog.i(TAG, "Playback timing requires a full remux: ${error.message}")
+                    RecordingSessionMuxer.retime(context, segmentFile, output, scale, playbackFrameRate).getOrThrow()
+                }
+                .getOrThrow()
+            val retimed = runCatching {
+                when (playbackRetimeFor(captureFps, playbackFrameRate, fixedRate, timing != null, timing?.hasAudio == true)) {
+                    PlaybackRetime.Untouched -> segmentFile
+                    PlaybackRetime.Nominal -> scaled(nominalScale)
+                    PlaybackRetime.Measured -> {
+                        val measured = checkNotNull(timing)
+                        scaled(measuredTimestampScale(measured.frames, measured.firstUs(), measured.lastUs(),
+                            playbackFrameRate, nominalScale))
+                    }
+                    PlaybackRetime.Exact -> exactPlaybackClock(segmentFile, output, playbackFrameRate, checkNotNull(timing))
+                        .recoverCatching { error ->
+                            Log.w(TAG, "Exact playback clock unavailable; using the nominal clock", error)
+                            scaled(nominalScale)
+                        }
+                        .getOrThrow()
+                }
+            }
             ContextCompat.getMainExecutor(context).execute {
                 retimed.fold(onSuccess = { file ->
-                    segmentFile.delete()
-                    onComplete(file, (capturedDurationMs * timestampScale).toLong().coerceAtLeast(1L))
+                    if (file != segmentFile) segmentFile.delete()
+                    onComplete(file, if (reportPlaybackDuration) {
+                        (capturedDurationMs * nominalScale).toLong().coerceAtLeast(1L)
+                    } else capturedDurationMs)
                 }, onFailure = { error ->
                     Log.e(TAG, "Playback conversion failed for the recorded segment", error)
                     reportRuntimeFailure("Playback speed could not be changed. The clip is available at its recorded speed.")
@@ -4983,19 +5694,57 @@ class CameraRuntimeController(
         }
     }
 
+    /** In the MP4 tables (whole rates in place; any rate through the index editor), otherwise a lossless remux. */
+    private fun exactPlaybackClock(
+        segmentFile: File,
+        output: File,
+        playbackFrameRate: Double,
+        timing: SlowMotionMp4Clock.VideoTiming,
+    ): Result<File> = runCatching { frameClockFor(playbackFrameRate) }.mapCatching { clock ->
+        val ranks = presentationRanks(timing.presentationTicks)
+        val inPlace = if (clock.denominator == 1L) {
+            SlowMotionMp4Clock.retimeInPlace(segmentFile, Math.toIntExact(clock.numerator))
+        } else {
+            Result.failure(IllegalStateException("A fractional playback clock needs the index editor"))
+        }
+        inPlace.recoverCatching {
+            Mp4IndexEditor.retime(segmentFile, Mp4IndexEditor.Clock.Exact(clock, ranks)).getOrThrow()
+        }.recoverCatching { error ->
+            DiveLog.i(TAG, "Playback timing metadata requires a full remux: ${error.message}")
+            RecordingSessionMuxer.retimeToFrameClock(segmentFile, output, clock, ranks).getOrThrow()
+        }.getOrThrow()
+    }
+
+    /** The original capture intervals, logged once per take before the playback clock hides any gap. */
+    private fun logSlowMotionSourceClock(sourceFps: Int, timing: SlowMotionMp4Clock.VideoTiming) {
+        runCatching {
+            val runs = timing.runs
+            val intervals = runs.groupBy { it.durationTicks }.mapValues { (_, same) -> same.sumOf { it.count } }
+            val gaps = runs.filter { it.durationTicks.toDouble() / timing.timeScale > 1.5 / sourceFps }
+            val durationTicks = runs.fold(0L) { total, run ->
+                Math.addExact(total, Math.multiplyExact(run.count, run.durationTicks))
+            }
+            DiveLog.i("DiveSlowMotion", "Source clock captureFps=$sourceFps clockFps=$sourceFps scale=${timing.timeScale} " +
+                "frames=${timing.frames} durationTicks=$durationTicks " +
+                "intervals=${intervals.entries.sortedByDescending { it.value }.take(16)} " +
+                "longIntervalFrames=${gaps.sumOf { it.count }} firstGaps=${gaps.take(12)}")
+        }.onFailure { Log.w(TAG, "Slow-motion source timing summary unavailable", it) }
+    }
+
     private fun completeCameraXSegment(
         segmentFile: File,
         result: Result<File>,
         durationMs: Long,
         reviewBoundary: Boolean,
+        hasData: Boolean? = null,
     ) {
         result.onSuccess { completedFile ->
             completedRecordingDurationMs += durationMs
             RecordingClock.durationMs.value = completedRecordingDurationMs
-            if (completedFile.isFile && completedFile.length() > 0L) {
+            if (hasData ?: (completedFile.isFile && completedFile.length() > 0L)) {
                 recordingSegmentFiles += completedFile
             }
-            Log.i(TAG, "Recording review segment finalized: $completedFile durationMs=$durationMs")
+            DiveLog.i(TAG, "Recording review segment finalized: $completedFile durationMs=$durationMs")
         }.onFailure { error ->
             Log.e(TAG, "Recording finalize failed", error)
             segmentFile.delete()
@@ -5016,6 +5765,9 @@ class CameraRuntimeController(
             // URI/clock behind would imply that Resume can still append.
             recordingSegmentFinalizingForReview = false
             finishRecordingSession(deleteLatest = false)
+            // The reducer owns `camera.recording`; without this the HUD came back from Home or
+            // a camera eviction showing a frozen REC clock. Stop is idempotent on an idle controller.
+            if (latestState.recording) onCameraCommand?.invoke(CameraCommand.StopVideoRecording)
         }
     }
 
@@ -5061,11 +5813,14 @@ class CameraRuntimeController(
         val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED && currentValue(latestState, ".audio_recording") == "On"
         val hdrLogMode = resolvedHdrLogMode(latestState)
+        val eightKBitrate = eightKVideoBitrateBps(latestState, fps, hdrLogMode)
+        noteVideoBitrateLimit(MediaFormat.MIMETYPE_VIDEO_HEVC, EIGHT_K_SIZE, fps, eightKBitrate)
 
         cameraBindGeneration++
         cameraProvider?.unbindAll()
         camera = null
         videoCapture = null
+        clearDirectHdrBinding()
         imageCapture = null
         imageAnalysis = null
         cam2Session = null
@@ -5082,13 +5837,14 @@ class CameraRuntimeController(
                     zoomRatio = recorderZoomRatio(latestState, cameraId),
                     focusDiopters = manualFocusRequestFor(latestState)?.diopters,
                     hdrLogMode = hdrLogMode,
+                    videoBitrateBps = eightKBitrate,
                 ),
                 onStarted = {
                     currentRecordingSegmentDurationMs = 0L
                     RecordingClock.paused.value = false
                     cameraRequestHandler.removeCallbacks(directRecordingClockRunnable)
                     cameraRequestHandler.post(directRecordingClockRunnable)
-                    Log.i(
+                    DiveLog.i(
                         TAG,
                         "Direct 8K segment started: $segmentFile capture=${fps}fps " +
                             "playback=${playbackFrameRate}fps dynamicRange=$hdrLogMode " +
@@ -5114,6 +5870,34 @@ class CameraRuntimeController(
         }
     }
 
+    /**
+     * Owner rule: a recorder failure never deletes a take that holds frames. The kept take shows
+     * the failure's usual message once, then continues as a normal segment: retimed to the
+     * selected playback fps, reviewed and published. Only this error path reads its headers.
+     */
+    private fun keepErroredTake(
+        segmentFile: File,
+        result: Result<Long>,
+        message: (Throwable) -> String,
+    ): Result<Long> {
+        val error = result.exceptionOrNull() ?: return result
+        if (!segmentFile.holdsEncodedMedia()) return result
+        Log.e(TAG, "Recorder failed; keeping encoded take $segmentFile", error)
+        reportRuntimeFailure(message(error))
+        return Result.success(currentRecordingSegmentDurationMs) // the last 100 ms clock tick
+    }
+
+    /**
+     * A take that ended without Stop, Pause or Delete (a recorder error, a lost source) waits for
+     * its playback retime before the session ends. Until then that end is parked as a Stop, so a
+     * Stop, Pause or Delete pressed meanwhile waits for this take instead of discarding it.
+     */
+    private fun parkUnsolicitedFinalize() {
+        if (recordingSegmentFinalizingForReview) return
+        recordingSegmentFinalizingForReview = true
+        if (pendingRecordingAction == null) pendingRecordingAction = CameraCommand.StopVideoRecording
+    }
+
     private fun finalizeCamera2EightKSegment(
         segmentFile: File,
         result: Result<Long>,
@@ -5127,18 +5911,22 @@ class CameraRuntimeController(
             playbackFrameRate,
         )
         val label = "8K ${captureFrameRate}fps/${playbackFrameRate}fps playback"
-        if (result.isFailure || kotlin.math.abs(timestampScale - 1.0) <= 0.000_001) {
-            finalizeCamera2VariableRateSegment(segmentFile, result, label)
+        val outcome = keepErroredTake(segmentFile, result) { error -> "$label failed: ${error.message ?: "invalid output"}" }
+        if (outcome.isFailure || kotlin.math.abs(timestampScale - 1.0) <= 0.000_001) {
+            finalizeCamera2VariableRateSegment(segmentFile, outcome, label)
             return
         }
 
-        finalizeWithPlayback(segmentFile, result.getOrThrow(), timestampScale, playbackFrameRate) { file, duration ->
+        // Camera2EightKRecorder holds a fixed [fps, fps] range for the whole take.
+        parkUnsolicitedFinalize()
+        finalizeWithPlayback(segmentFile, outcome.getOrThrow(), captureFrameRate, playbackFrameRate,
+            fixedRate = true, reportPlaybackDuration = true) { file, duration ->
             finalizeCamera2VariableRateSegment(file, Result.success(duration), label)
         }
     }
 
     private fun playbackFps(state: CameraState, captureFps: Int): Double =
-        CameraCatalog.selectedPlaybackFps(currentValue(state, ".playback_fps"), captureFps)
+        CameraCatalog.effectivePlaybackFps(state.activeMode, currentValue(state, ".playback_fps"), captureFps)
 
     private fun selectedPipeline(state: CameraState): com.mobiledivecontrol.core.CameraPipeline {
         val rate = CameraCatalog.captureFrameRateFps(currentValue(state, ".frame_rate"))
@@ -5192,7 +5980,12 @@ class CameraRuntimeController(
         val pinnedTele = lens == "3x" && selectedPipeline(state) == com.mobiledivecontrol.core.CameraPipeline.RegularUhd
         val sourceZoom = if (pinnedTele || (cameraId != backCameraProfile?.logicalCameraId && lens != "front"))
             logicalZoom / requestedZoomRatio(lens).toFloat() else logicalZoom
-        return sourceZoom
+        // A constrained session (100 fps and up) cannot change sensor: on the logical camera a zoom below
+        // the selected lens's own ratio failed every request (S25 at 240 fps, 0.9 on the 1x lens: error 4).
+        val lensFloor = if (cameraId == backCameraProfile?.logicalCameraId &&
+            (CameraCatalog.captureFrameRateFps(currentValue(state, ".frame_rate")) ?: 0) >= 100
+        ) requestedZoomRatio(lens).toFloat() else 0f
+        return sourceZoom.coerceAtLeast(lensFloor)
             .coerceIn(range?.lower ?: 1f,
                 range?.upper ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
     }
@@ -5206,7 +5999,6 @@ class CameraRuntimeController(
             return
         }
         if (SystemClock.elapsedRealtime() < preparedRetryAfterMs) return
-        val highSpeed = isHighSpeedSelection(latestState)
         val nativeLog = usesNativeLogRecorder(latestState)
         val slowMotion = latestState.activeMode == com.mobiledivecontrol.core.CameraModeId.SlowMotion
         val captureFps = CameraCatalog.captureFrameRateFps(currentValue(latestState, ".frame_rate"))
@@ -5231,39 +6023,12 @@ class CameraRuntimeController(
                     it.upper == it.lower } == true }.getOrDefault(false)
             if (!acceptsRate) return
         }
-        val highSpeedCodec = if (uhdProfile == null && highSpeed && captureFps != null) {
-            val preferHevc = slowMotion || currentValue(latestState, ".video_format")?.startsWith("HEVC") == true
-            val hevc = encoderSupports(size, captureFps, MediaFormat.MIMETYPE_VIDEO_HEVC)
-            if (hevc && (preferHevc || !encoderSupports(size, captureFps, MediaFormat.MIMETYPE_VIDEO_AVC)))
-                TimeLapseVideoCodec.HEVC else TimeLapseVideoCodec.H264
-        } else null
-        val speed = hyperlapseSpeedFactor(currentValue(latestState, ".speed"), currentValue(latestState, ".day_night"), suggestedHyperlapseMotionSpeedMode)
-        val selection = uhdProfile?.config(currentValue(latestState, ".audio_recording") != "Off") ?: PreparedCamera2Recorder.Config(
-            regularUhd = selectedPipeline(latestState) == com.mobiledivecontrol.core.CameraPipeline.RegularUhd,
-            cameraId = id,
-            size = size,
-            highSpeedFps = if (highSpeed && !nativeLog) captureFps else null,
-            captureRate = if (nativeLog) 30.0 else hyperlapseCaptureRateFps(speed),
-            playbackFps = if (highSpeed) checkNotNull(captureFps) else 30,
-            codec = if (nativeLog) TimeLapseVideoCodec.HEVC else highSpeedCodec ?: hyperlapseVideoCodec(currentValue(latestState, ".video_format")),
-            night = !highSpeed && !nativeLog && (currentValue(latestState, ".day_night") == "Night" ||
-                currentValue(latestState, ".speed")?.startsWith("Night ") == true),
-            slowMotion = slowMotion,
-            nativeLog = nativeLog,
-            recordAudio = currentValue(latestState, ".audio_recording") != "Off",
-            nativeStabilization = currentValue(latestState, ".video_stabilization") == "Standard",
-            hyperlapseAuto = latestState.activeMode == com.mobiledivecontrol.core.CameraModeId.Hyperlapse && currentValue(latestState, ".speed") == "Auto",
-            // A logical zoom of 3x can remain a crop of the main sensor in dim light. Pin both
-            // regular recorder outputs to the selected lens so its calibrated focus range is
-            // applied to that lens, just as in the CameraX manual-focus graph. Keep the route
-            // across AF/manual changes; high-speed and native LOG retain their required topology.
-            physicalCameraId = if (Build.VERSION.SDK_INT >= 28 && !nativeLog && (captureFps ?: 0) < 100 &&
-                id == backCameraProfile?.logicalCameraId) selectedLensProfile(latestState)?.physicalCameraId else null,
-        )
-        if (nativeLog && (captureFps != 30 || size.width > 3840 || size.height > 2160 || id != "0")) {
+        val selection = preparedRecorderConfig(latestState, id, size, captureFps, uhdProfile)
+        val nativeLogRates = latestState.capabilities?.nativeLogFrameRates ?: setOf(30)
+        if (nativeLog && (captureFps !in nativeLogRates || size.width > 3840 || size.height > 2160 || id != "0")) {
             preparedRecorder.release()
             pendingCaptureActionAfterGraphBind = null
-            reportRuntimeFailure("Native LOG currently requires the rear camera at FHD/UHD 30 fps")
+            reportRuntimeFailure("Native LOG currently requires the rear camera at FHD/UHD ${nativeLogRates.sorted().joinToString("/")} fps")
             return
         }
         preparedRecorder.configureNativeLogRequest = if (nativeLog) ({ builder -> populateNativeLogLook(builder, id) }) else null
@@ -5274,7 +6039,13 @@ class CameraRuntimeController(
             Log.w(TAG, "Recording camera temporarily unavailable", error)
             return
         }
+        if (deferPreparedBitrateReopen(selection, continuityPrepared)) {
+            preparedRecorder.update(controls)
+            return
+        }
         if (preparedRecorder.config == selection) {
+            cancelPreparedBitrateReopen()
+            cancelPreparedFirstFrameWait()
             preparedRecorder.update(controls)
             // Rapid navigation may return to this still-live graph while its cover is pending.
             if (continuityPrepared) onPreviewPresented?.invoke()
@@ -5289,14 +6060,22 @@ class CameraRuntimeController(
             return
         }
         if (!continuityPrepared && preparedRecorder.ownsCamera && deferForPreviewContinuity()) return
+        if (awaitPreparedFirstFrame()) return
         cancelResumeStreamCheck()
         cancelPresentedGraphTransition()
+        cancelPreparedBitrateReopen()
+        cancelPreparedFirstFrameWait()
         cancelCameraBindRetry(resetAttempts = true)
         cameraBindGeneration++
+        // The COMPATIBLE recorder host retires any SurfaceView graph: drop its presentation state.
+        directPresentationTarget = null
+        lastDirectFrameAtMs = 0L
+        stoppedPreviewRefresh = null
         preparedRecorder.release()
         cameraProvider?.unbindAll()
         camera = null
         videoCapture = null
+        clearDirectHdrBinding()
         imageCapture = null
         imageAnalysis = null
         cam2Session = null
@@ -5305,12 +6084,15 @@ class CameraRuntimeController(
         nativeFocusActive = false
         deferredNavigationGraphKey = null
         pendingCameraBindGraphKey = null
+        noteVideoBitrateLimit(videoMime(selection.codec), selection.size,
+            selection.highSpeedFps ?: selection.playbackFps, selection.videoBitrateBps)
         preparedRecorder.prepare(host.select(PreviewView.ImplementationMode.COMPATIBLE), selection, controls,
             onReady = {
                 pendingCaptureActionAfterGraphBind?.let { action ->
                     pendingCaptureActionAfterGraphBind = null
                     cameraRequestHandler.post(action)
                 }
+                releasePreparedFirstFrameWait()
             },
             onPresented = { onPreviewPresented?.invoke() },
             onError = { error ->
@@ -5319,6 +6101,169 @@ class CameraRuntimeController(
                 reportRuntimeFailure("Recording preview failed: ${error.message}")
             },
         )
+    }
+
+    /**
+     * The recorder [bindPreparedRecorder] opens for [state] on camera [id] at [size]. The shutter's
+     * readiness check builds the same value, so both always name one configuration.
+     */
+    private fun preparedRecorderConfig(
+        state: CameraState,
+        id: String,
+        size: Size,
+        captureFps: Int?,
+        uhdProfile: UhdCaptureProfile?,
+    ): PreparedCamera2Recorder.Config {
+        val highSpeed = isHighSpeedSelection(state)
+        val nativeLog = usesNativeLogRecorder(state)
+        val slowMotion = state.activeMode == com.mobiledivecontrol.core.CameraModeId.SlowMotion
+        // 48/100 fps Slow Motion records its 60/120 fps source; Save selects the frames (legacy).
+        val sourceFps = if (slowMotion && uhdProfile == null) captureFps?.let(CameraCatalog::slowMotionSourceFps) else captureFps
+        val highSpeedCodec = if (uhdProfile == null && highSpeed && sourceFps != null) {
+            val preferHevc = slowMotion || currentValue(state, ".video_format")?.startsWith("HEVC") == true
+            val hevc = encoderSupports(size, sourceFps, MediaFormat.MIMETYPE_VIDEO_HEVC)
+            if (hevc && (preferHevc || !encoderSupports(size, sourceFps, MediaFormat.MIMETYPE_VIDEO_AVC)))
+                TimeLapseVideoCodec.HEVC else TimeLapseVideoCodec.H264
+        } else null
+        val speed = hyperlapseSpeedFactor(currentValue(state, ".speed"), currentValue(state, ".day_night"), suggestedHyperlapseMotionSpeedMode)
+        val selection = uhdProfile?.config(currentValue(state, ".audio_recording") != "Off") ?: PreparedCamera2Recorder.Config(
+            regularUhd = selectedPipeline(state) == com.mobiledivecontrol.core.CameraPipeline.RegularUhd,
+            cameraId = id,
+            size = size,
+            highSpeedFps = if (highSpeed && !nativeLog) sourceFps else null,
+            captureRate = if (nativeLog) 30.0 else hyperlapseCaptureRateFps(speed),
+            playbackFps = if (highSpeed) checkNotNull(sourceFps) else if (nativeLog) captureFps ?: 30 else 30,
+            codec = if (nativeLog) TimeLapseVideoCodec.HEVC else highSpeedCodec ?: hyperlapseVideoCodec(currentValue(state, ".video_format")),
+            night = !highSpeed && !nativeLog && (currentValue(state, ".day_night") == "Night" ||
+                currentValue(state, ".speed")?.startsWith("Night ") == true),
+            slowMotion = slowMotion,
+            nativeLog = nativeLog,
+            leanNativeLog = nativeLog && LEAN_NATIVE_LOG,
+            declaredHighSpeed = highSpeed && !nativeLog &&
+                SamsungSlowMotionPolicy.declares(Build.MANUFACTURER, Build.MODEL, sourceFps),
+            slowMotionShootingMode = highSpeed && !nativeLog && SamsungSlowMotionPolicy.slowMotionShootingMode(
+                Build.MANUFACTURER, Build.MODEL, sourceFps, lensFocuses(id)),
+            manualControls = highSpeed && !nativeLog &&
+                SamsungSlowMotionPolicy.manualControls(Build.MANUFACTURER, Build.MODEL, sourceFps),
+            recordAudio = currentValue(state, ".audio_recording") != "Off",
+            nativeStabilization = currentValue(state, ".video_stabilization") == "Standard",
+            hyperlapseAuto = state.activeMode == com.mobiledivecontrol.core.CameraModeId.Hyperlapse && currentValue(state, ".speed") == "Auto",
+            // A logical zoom of 3x can remain a crop of the main sensor in dim light. Pin both
+            // regular recorder outputs to the selected lens so its calibrated focus range is
+            // applied to that lens, just as in the CameraX manual-focus graph. Keep the route
+            // across AF/manual changes; high-speed and native LOG retain their required topology.
+            physicalCameraId = if (Build.VERSION.SDK_INT >= 28 && !nativeLog && (captureFps ?: 0) < 100 &&
+                id == backCameraProfile?.logicalCameraId) selectedLensProfile(state)?.physicalCameraId else null,
+        )
+        // Auto (the default) allocates nothing more on this per-applyState path.
+        val bitrate = preparedVideoBitrateBps(state, selection) ?: return selection
+        return selection.copy(videoBitrateBps = bitrate)
+    }
+
+    /** What [bindPreparedRecorder] opens for [state]; null until a camera and size can be named. */
+    private fun desiredPreparedRecorderConfig(state: CameraState): PreparedCamera2Recorder.Config? {
+        val captureFps = CameraCatalog.captureFrameRateFps(currentValue(state, ".frame_rate"))
+        val uhdProfile = verifiedUhdProfile(state, captureFps)
+        val id = uhdProfile?.cameraId ?: selectedCameraIdForBinding(state, desiredLensFacing(state)) ?: return null
+        val size = highSpeedResolutionSize(desiredResolutionValue(state)) ?: return null
+        return preparedRecorderConfig(state, id, size, captureFps, uhdProfile)
+    }
+
+    /**
+     * Whether the open recorder records what [desired] names. prepare() picks the relay viewfinder
+     * buffer itself, and Hyperlapse Auto re-derives its cadence from Samsung's live suggestion;
+     * neither makes an open recorder stale for the shutter.
+     */
+    private fun preparedRecorderMatches(
+        prepared: PreparedCamera2Recorder.Config?,
+        desired: PreparedCamera2Recorder.Config,
+    ): Boolean = prepared != null && prepared == desired.copy(
+        relayViewfinder = prepared.relayViewfinder,
+        captureRate = if (desired.hyperlapseAuto) prepared.captureRate else desired.captureRate,
+    )
+
+    private var preparedBitrateRequestBps: Int? = null
+    private var preparedBitrateRequestAtMs = 0L
+    private var pendingPreparedBitrateReopen: Runnable? = null
+
+    /**
+     * Video bitrate rungs stepped on a prepared route within the graph quiet period (a held housing
+     * button repeats faster than that) reopen the camera once, after the choice rests. Separate
+     * presses further apart than the quiet period still reopen once each. A waiting shutter or an
+     * already covered transition reopens at once.
+     */
+    private fun deferPreparedBitrateReopen(
+        selection: PreparedCamera2Recorder.Config,
+        continuityPrepared: Boolean,
+    ): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (selection.videoBitrateBps != preparedBitrateRequestBps) {
+            preparedBitrateRequestBps = selection.videoBitrateBps
+            preparedBitrateRequestAtMs = now
+        }
+        val prepared = preparedRecorder.config ?: return false
+        if (continuityPrepared || pendingCaptureActionAfterGraphBind != null || prepared == selection ||
+            prepared != selection.copy(videoBitrateBps = prepared.videoBitrateBps)
+        ) return false
+        val quietMs = cameraGraphRequestQuietRemainingMs(preparedBitrateRequestAtMs, now)
+        if (quietMs <= 0L) return false
+        pendingPreparedBitrateReopen?.let(cameraRequestHandler::removeCallbacks)
+        val reopen = Runnable {
+            pendingPreparedBitrateReopen = null
+            if (cameraInitializationComplete && usesPreparedRecorder(latestState)) bindPreparedRecorder()
+        }
+        pendingPreparedBitrateReopen = reopen
+        cameraRequestHandler.postDelayed(reopen, quietMs)
+        return true
+    }
+
+    private fun cancelPreparedBitrateReopen() {
+        pendingPreparedBitrateReopen?.let(cameraRequestHandler::removeCallbacks)
+        pendingPreparedBitrateReopen = null
+    }
+
+    private var preparedFirstFrameWait: Runnable? = null
+    private var preparedFirstFrameDeadlineMs = 0L
+
+    /**
+     * Closing a prepared session before its first frame stalls the S25 camera HAL: close() then
+     * blocks the main thread for about 7 s ("waitUntilDrained failed", "Shutting down in an error
+     * state"; the legacy app does the same on two quick Slow Motion frame-rate presses). A graph
+     * change that would close a session still opening (quick presses on frame rate, size, lens or
+     * Video bitrate) waits for that first frame, at most [PREPARED_FIRST_FRAME_WAIT_MS], and then
+     * rebinds once with the latest selection. True while the caller must wait.
+     */
+    private fun awaitPreparedFirstFrame(): Boolean {
+        if (!preparedRecorder.ownsCamera || preparedRecorder.hasFirstFrame) return false
+        val now = SystemClock.elapsedRealtime()
+        if (preparedFirstFrameDeadlineMs == 0L) preparedFirstFrameDeadlineMs = now + PREPARED_FIRST_FRAME_WAIT_MS
+        val remainingMs = preparedFirstFrameDeadlineMs - now
+        if (remainingMs <= 0L) return false
+        preparedFirstFrameWait?.let(cameraRequestHandler::removeCallbacks)
+        lateinit var wait: Runnable
+        wait = Runnable {
+            if (preparedFirstFrameWait !== wait) return@Runnable
+            preparedFirstFrameWait = null
+            // Paused or detached meanwhile: the resume bind opens the latest selection instead.
+            if (lifecycleOwner?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) != true) return@Runnable
+            bindCamera(force = true, continuityPrepared = true)
+        }
+        preparedFirstFrameWait = wait
+        cameraRequestHandler.postDelayed(wait, remainingMs)
+        return true
+    }
+
+    /** The prepared session's first frame arrived: a graph change waiting for it runs now. */
+    private fun releasePreparedFirstFrameWait() {
+        val wait = preparedFirstFrameWait ?: return
+        cameraRequestHandler.removeCallbacks(wait)
+        cameraRequestHandler.post(wait)
+    }
+
+    private fun cancelPreparedFirstFrameWait() {
+        preparedFirstFrameWait?.let(cameraRequestHandler::removeCallbacks)
+        preparedFirstFrameWait = null
+        preparedFirstFrameDeadlineMs = 0L
     }
 
     private fun observeRecorderCapture(result: TotalCaptureResult) {
@@ -5343,7 +6288,7 @@ class CameraRuntimeController(
             vendorColorTempResultKey = makeVendorResultKey("samsung.android.control.colorTemperature")
             vendorEvMeterResultKey = makeVendorResultKey("samsung.android.control.evCompensationValue")
         }
-        val kelvin = readVendorResult(result, vendorColorTempResultKey) { vendorColorTempResultKey = null }
+        val kelvin = readVendorKelvin(result)
         val ev = readVendorResult(result, vendorEvMeterResultKey) { vendorEvMeterResultKey = null }
         onMeteredExposure?.invoke(com.mobiledivecontrol.core.MeteredExposure(
             iso = lastAeSensitivity, shutterNs = lastAeExposureNs, wbKelvin = kelvin, evTenths = ev))
@@ -5371,7 +6316,20 @@ class CameraRuntimeController(
         val file = File(directory, "segment-${(recordingSegmentFiles.size + 1).toString().padStart(4, '0')}.mp4")
         activeRecordingSegmentFile = file
         val fps = CameraCatalog.captureFrameRateFps(currentValue(latestState, ".frame_rate")) ?: 120
-        val playback = playbackFps(latestState, if (nativeLog) 30 else fps)
+        val nativeLogFps = preparedRecorder.config?.playbackFps ?: 30
+        val playback = playbackFps(latestState, if (nativeLog) nativeLogFps else fps)
+        val slowMotion = latestState.activeMode == CameraModeId.SlowMotion
+        // The bound recorder's cadence: 60/120 fps for a 48/100 fps Slow Motion selection.
+        val sourceFps = preparedRecorder.config?.highSpeedFps ?: fps
+        val frameSelected = slowMotion && highSpeed && !nativeLog && sourceFps != fps
+        // Constrained sessions deliver frames in capture batches whose timestamps the HAL may interpolate.
+        // An exact playback clock (a silent take slowed to a fixed rate) rewrites every delta, so only
+        // takes that keep their recorded relative timing need the batch timing restored.
+        val keepsClock = frameSelected || preparedRecorder.config?.recordAudio == true ||
+            kotlin.math.abs(captureToPlaybackTimestampScale(fps, playback) - 1.0) <= 0.000_001
+        val batchSourceFps = preparedRecorder.config?.takeIf { highSpeed && !nativeLog && keepsClock && it.constrained }?.highSpeedFps
+        // Read now: a release before the finalize callback clears the recorder's config.
+        val sourceBitrateBps = if (frameSelected) preparedRecorder.config?.videoBitrateBps else null
         try {
             preparedRecorder.start(file,
                 onStarted = {
@@ -5381,8 +6339,10 @@ class CameraRuntimeController(
                     cameraRequestHandler.post(directRecordingClockRunnable)
                 },
                 onFinalized = { result ->
-                    if (nativeLog) finalizeCamera2HighSpeedSegment(file, result, 30, playback, "Native LOG")
-                    else if (highSpeed) finalizeCamera2HighSpeedSegment(file, result, fps, playback)
+                    if (nativeLog) finalizeCamera2HighSpeedSegment(file, result, nativeLogFps, playback, "Native LOG")
+                    else if (highSpeed) finalizeCamera2HighSpeedSegment(file, result, fps, playback,
+                        slowMotionSourceFps = sourceFps.takeIf { slowMotion }, frameSelected = frameSelected,
+                        sourceBitrateBps = sourceBitrateBps, batchSourceFps = batchSourceFps)
                     else finalizeCamera2VariableRateSegment(file, result, "Hyperlapse")
                 },
             )
@@ -5395,15 +6355,65 @@ class CameraRuntimeController(
 
     private fun finalizeCamera2HighSpeedSegment(
         segmentFile: File, result: Result<Long>, captureFps: Int, playbackFps: Double, label: String = "High-speed",
+        slowMotionSourceFps: Int? = null, frameSelected: Boolean = false, sourceBitrateBps: Int? = null,
+        batchSourceFps: Int? = null,
     ) {
         cameraRequestHandler.removeCallbacks(directRecordingClockRunnable)
         if (activeRecordingSegmentFile == segmentFile) activeRecordingSegmentFile = null
-        val scale = captureToPlaybackTimestampScale(captureFps, playbackFps)
-        if (result.isFailure || scale == 1.0) {
-            completeCamera2HighSpeedSegment(segmentFile, result, label)
+        val outcome = keepErroredTake(segmentFile, result) { error ->
+            "$label recording failed: ${error.message ?: "invalid output"}"
+        }
+        if (batchSourceFps == null || outcome.isFailure) {
+            continueCamera2HighSpeedSegment(segmentFile, outcome, captureFps, playbackFps, label,
+                slowMotionSourceFps, frameSelected, sourceBitrateBps)
             return
         }
-        finalizeWithPlayback(segmentFile, result.getOrThrow(), scale, playbackFps) { file, duration ->
+        // Restore the sensor frame period inside each capture batch (the S25 at 120 fps stamps
+        // them 1/240 s apart) before review, playback conversion or Save reads the take. Only the
+        // stts deltas change, off the main thread; any failure keeps the take as recorded.
+        // Park an unrequested end first: a Stop, Pause or Delete arriving during the pass must wait
+        // for this take instead of finishing (and deleting) the session under it.
+        parkUnsolicitedFinalize()
+        highSpeedBatchTimingExecutor.execute {
+            SlowMotionMp4Clock.deinterpolateBatchesInPlace(segmentFile, batchSourceFps)
+                .onSuccess { restored ->
+                    if (restored) DiveLog.i(TAG, "High-speed batch timestamps restored: ${segmentFile.name} sourceFps=$batchSourceFps")
+                }
+                .onFailure { Log.w(TAG, "High-speed batch timestamps left as recorded", it) }
+            ContextCompat.getMainExecutor(context).execute {
+                continueCamera2HighSpeedSegment(segmentFile, outcome, captureFps, playbackFps, label,
+                    slowMotionSourceFps, frameSelected, sourceBitrateBps)
+            }
+        }
+    }
+
+    private fun continueCamera2HighSpeedSegment(
+        segmentFile: File, outcome: Result<Long>, captureFps: Int, playbackFps: Double, label: String,
+        slowMotionSourceFps: Int?, frameSelected: Boolean, sourceBitrateBps: Int?,
+    ) {
+        if (outcome.isSuccess && frameSelected) {
+            // Keep the 60/120 fps source reviewable at once: the player supplies the output speed,
+            // and only Save selects the 48/100 fps frames and encodes them (the legacy contract).
+            recordingNeedsCadenceExport = true
+            recordingCadenceFps = captureFps
+            recordingCadencePlaybackFps = playbackFps
+            recordingCadenceSourceBitrateBps = sourceBitrateBps
+            if (recordingClockSession == RecordingClock.session) {
+                RecordingClock.reviewPlaybackSpeed.value = (playbackFps / captureFps).toFloat()
+            }
+            completeCamera2HighSpeedSegment(segmentFile, outcome, label)
+            return
+        }
+        val scale = captureToPlaybackTimestampScale(captureFps, playbackFps)
+        if (outcome.isFailure || kotlin.math.abs(scale - 1.0) <= 0.000_001) {
+            completeCamera2HighSpeedSegment(segmentFile, outcome, label)
+            return
+        }
+        // These recorders hold a fixed sensor cadence. The HUD clock and the review's recorded-FPS
+        // readout count capture (wall-clock) time, not the slowed output's length.
+        parkUnsolicitedFinalize()
+        finalizeWithPlayback(segmentFile, outcome.getOrThrow(), captureFps, playbackFps, fixedRate = true,
+            reportPlaybackDuration = false, slowMotionSourceFps = slowMotionSourceFps) { file, duration ->
             completeCamera2HighSpeedSegment(file, Result.success(duration), label)
         }
     }
@@ -5416,7 +6426,7 @@ class CameraRuntimeController(
             RecordingClock.durationMs.value = completedRecordingDurationMs
             RecordingClock.playbackDurationMs.value = completedRecordingDurationMs
             if (segmentFile.isFile && segmentFile.length() > 0L) recordingSegmentFiles += segmentFile
-            Log.i(TAG, "$label segment finalized: $segmentFile durationMs=$durationMs")
+            DiveLog.i(TAG, "$label segment finalized: $segmentFile durationMs=$durationMs")
         }.onFailure { error ->
             Log.e(TAG, "$label segment finalize failed", error)
             segmentFile.delete()
@@ -5437,6 +6447,9 @@ class CameraRuntimeController(
         } else {
             recordingSegmentFinalizingForReview = false
             finishRecordingSession(deleteLatest = false)
+            // The reducer owns `camera.recording`: an unrequested end (recorder error, lost source)
+            // must not leave a frozen REC clock. A user or controller Stop has already cleared it.
+            if (latestState.recording) onCameraCommand?.invoke(CameraCommand.StopVideoRecording)
         }
     }
 
@@ -5449,7 +6462,7 @@ class CameraRuntimeController(
             !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
             !host.isAttachedToWindow
         ) {
-            Log.i(TAG, "Skipping direct-recorder rebind while camera surface is inactive")
+            DiveLog.i(TAG, "Skipping direct-recorder rebind while camera surface is inactive")
             return
         }
         bindCamera(force = true)
@@ -5463,7 +6476,8 @@ class CameraRuntimeController(
         cameraRequestHandler.removeCallbacks(directRecordingClockRunnable)
         val reviewBoundary = recordingSegmentFinalizingForReview
         if (activeRecordingSegmentFile == segmentFile) activeRecordingSegmentFile = null
-        result.onSuccess { durationMs ->
+        val outcome = keepErroredTake(segmentFile, result) { error -> "$modeLabel failed: ${error.message ?: "invalid output"}" }
+        outcome.onSuccess { durationMs ->
             currentRecordingSegmentDurationMs = durationMs
             completedRecordingDurationMs += durationMs
             RecordingClock.durationMs.value = completedRecordingDurationMs
@@ -5476,7 +6490,7 @@ class CameraRuntimeController(
                 completedRecordingDurationMs
             }
             if (segmentFile.isFile && segmentFile.length() > 0L) recordingSegmentFiles += segmentFile
-            Log.i(TAG, "Direct $modeLabel segment finalized: $segmentFile durationMs=$durationMs")
+            DiveLog.i(TAG, "Direct $modeLabel segment finalized: $segmentFile durationMs=$durationMs")
         }.onFailure { error ->
             Log.e(TAG, "Direct $modeLabel segment finalize failed", error)
             segmentFile.delete()
@@ -5497,6 +6511,9 @@ class CameraRuntimeController(
         } else {
             recordingSegmentFinalizingForReview = false
             finishRecordingSession(deleteLatest = false)
+            // The reducer owns `camera.recording`: an unrequested end (recorder error, lost source)
+            // must not leave a frozen REC clock. A user or controller Stop has already cleared it.
+            if (latestState.recording) onCameraCommand?.invoke(CameraCommand.StopVideoRecording)
         }
     }
 
@@ -5518,12 +6535,17 @@ class CameraRuntimeController(
         val segments = recordingSegmentFiles.toList()
         val reviewFile = File(sessionDirectory, "review.mp4")
         val measureSlowMotion = latestState.activeMode == CameraModeId.SlowMotion
+        // A 48/100 fps review plays its 60/120 fps source; the readout counts the frames Save keeps.
+        val cadenceFps = recordingCadenceFps.takeIf { recordingNeedsCadenceExport }
         RecordingClock.reviewUri.value = null
         RecordingClock.reviewFrameCount.value = null
         RecordingClock.reviewFinalizing.value = true
         recordingFinalizeExecutor.execute {
             val result = RecordingSessionMuxer.buildReview(segments, reviewFile)
-            val frameCount = if (measureSlowMotion) result.getOrNull()?.path?.let(RecordingSessionMuxer::videoFrameCount) else null
+            val sourceFrames = if (measureSlowMotion) result.getOrNull()?.path?.let(RecordingSessionMuxer::videoFrameCount) else null
+            val frameCount = if (sourceFrames != null && cadenceFps != null) {
+                SlowMotionRecordingPolicy.selectedFrameCount(sourceFrames, cadenceFps)
+            } else sourceFrames
             ContextCompat.getMainExecutor(context).execute completion@{
                 if (recordingSessionDirectory != sessionDirectory || !recordingSessionActive) {
                     return@completion
@@ -5533,13 +6555,12 @@ class CameraRuntimeController(
                         // A single finalized CameraX segment is already reviewable and is
                         // deliberately returned directly to avoid a lossless-but-expensive full
                         // remux. Multi-segment sessions still return the cumulative review file.
-                        recordingReviewFile = uri.path
-                            ?.let(::File)
-                            ?.takeIf { it.isFile && it.length() > 0L }
+                        // buildReview checked it on the finalize thread; Save checks it again there.
+                        recordingReviewFile = uri.path?.let(::File)
                         recordingReviewSegmentCount = segments.size
                         RecordingClock.reviewFrameCount.value = frameCount
                         RecordingClock.reviewUri.value = uri
-                        Log.i(TAG, "Cumulative recording preview ready: $uri")
+                        DiveLog.i(TAG, "Cumulative recording preview ready: $uri")
                     }
                     .onFailure { error ->
                         recordingReviewFile = null
@@ -5584,7 +6605,11 @@ class CameraRuntimeController(
             return
         }
         pendingRecordingAction = null
-        if (!recordingSessionActive) recordingSessionActive = true
+        if (!recordingSessionActive) {
+            sessionRequestedVideoBitrateBps = requestedVideoBitrateBps(latestState)
+            recordingSessionActive = true
+            RecordingRecovery.recordingActive = true
+        }
         startRecordingSegment()
     }
 
@@ -5593,7 +6618,11 @@ class CameraRuntimeController(
         pendingRecordingAction = null
         when (action) {
             CameraCommand.ResumeVideoRecording -> resumeVideoRecording()
-            CameraCommand.StopVideoRecording -> finishRecordingSession(deleteLatest = false)
+            CameraCommand.StopVideoRecording -> {
+                finishRecordingSession(deleteLatest = false)
+                // A parked unrequested end still shows REC in the reducer; see parkUnsolicitedFinalize.
+                if (latestState.recording) onCameraCommand?.invoke(CameraCommand.StopVideoRecording)
+            }
             CameraCommand.DeleteVideoRecording -> finishRecordingSession(deleteLatest = true)
             else -> Unit
         }
@@ -5601,7 +6630,11 @@ class CameraRuntimeController(
 
     private fun stopVideoRecording() {
         if (recordingSegmentFinalizingForReview) {
-            pendingRecordingAction = CameraCommand.StopVideoRecording
+            // A user Delete parked behind this finalize stays a Delete: no Stop (ON_PAUSE,
+            // thermal Cooling, leaving Camera mode) may turn it into a publish.
+            if (pendingRecordingAction != CameraCommand.DeleteVideoRecording) {
+                pendingRecordingAction = CameraCommand.StopVideoRecording
+            }
             return
         }
         if (directCamera2RecorderBusy()) {
@@ -5625,16 +6658,32 @@ class CameraRuntimeController(
     private fun deleteVideoRecording() {
         if (recordingSegmentFinalizingForReview) {
             pendingRecordingAction = CameraCommand.DeleteVideoRecording
+            markRecordingSessionDiscarded()
             return
         }
         if (directCamera2RecorderBusy()) {
             pendingRecordingAction = CameraCommand.DeleteVideoRecording
+            markRecordingSessionDiscarded()
             recordingSegmentFinalizingForReview = true
             RecordingClock.reviewFinalizing.value = true
             stopDirectCamera2Recorder()
             return
         }
         finishRecordingSession(deleteLatest = true)
+    }
+
+    /**
+     * A Delete parked behind a finalize is durable at once: if the process dies before the parked
+     * Delete runs, recovery deletes the marked workspace and never publishes it.
+     */
+    private fun markRecordingSessionDiscarded() {
+        val directory = recordingSessionDirectory ?: return
+        if (!RecordingWorkspace.markDiscarded(context, directory)) Log.w(TAG, "Could not mark the deleted recording session $directory")
+        // A take still finalizing may sit in the prepared workspace, outside the directory: mark it
+        // too, so crash recovery never publishes a take the diver deleted.
+        preparedRecorder.inFlightTake()?.let { (take, output) ->
+            if (output.parentFile == directory) RecordingWorkspace.markDiscarded(context, take)
+        }
     }
 
     private fun finishRecordingSession(deleteLatest: Boolean) {
@@ -5645,12 +6694,22 @@ class CameraRuntimeController(
         // A resumed recording can finalize spontaneously. Its old review covers only the
         // prefix of this append-only segment list.
         val preparedReview = recordingReviewFile?.takeIf { recordingReviewSegmentCount == segments.size }
-        RecordingClock.reviewPlaybackSpeed.value = 1f
+        // The clock is process-wide. A detached controller finishing its last take must not reset
+        // the clock of a session that a newer controller has started since.
+        val ownsRecordingClock = recordingClockSession == RecordingClock.session
+        if (ownsRecordingClock) RecordingClock.reviewPlaybackSpeed.value = 1f
+        val needsCadenceExport = recordingNeedsCadenceExport
+        val cadenceFps = recordingCadenceFps
+        val cadencePlaybackFps = recordingCadencePlaybackFps
+        val cadenceSourceBitrateBps = recordingCadenceSourceBitrateBps
+        recordingNeedsCadenceExport = false
+        recordingCadenceSourceBitrateBps = null
         val displayName = recordingSessionDisplayName
             ?: "DiveControl_${System.currentTimeMillis()}.mp4"
         val saveLocation = latestState.recordingSaveLocation
         val metadataSnapshot = recordingMetadataSnapshot
         recordingSessionActive = false
+        sessionRequestedVideoBitrateBps = null
         if (cameraCooling.value) onCameraThermalChanged()
         pendingRecordingAction = null
         recordingSegmentFinalizingForReview = false
@@ -5662,38 +6721,76 @@ class CameraRuntimeController(
         recordingMetadataSnapshot = null
         completedRecordingDurationMs = 0L
         currentRecordingSegmentDurationMs = 0L
-        RecordingClock.durationMs.value = 0L
-        RecordingClock.playbackDurationMs.value = 0L
-        RecordingClock.timeLapseSpeedFactor.value = 1
-        RecordingClock.paused.value = false
-        RecordingClock.reviewUri.value = null
-        RecordingClock.reviewFinalizing.value = false
+        if (ownsRecordingClock) {
+            RecordingClock.durationMs.value = 0L
+            RecordingClock.playbackDurationMs.value = 0L
+            RecordingClock.timeLapseSpeedFactor.value = 1
+            RecordingClock.paused.value = false
+            RecordingClock.reviewUri.value = null
+            RecordingClock.reviewFinalizing.value = false
+            // A newer controller's session keeps recovery waiting; see recordingClockSession.
+            RecordingRecovery.recordingActive = false
+        }
         releaseShutterWhiteBalance()
 
         if (deleteLatest) {
+            sessionDirectory?.takeIf(RecordingWorkspace::isShared)?.let { directory ->
+                // Marked first, so a process death before the workspace thread deletes it can never
+                // let recovery publish it. Shared-storage deletes cost ~2 ms a file: never on main.
+                RecordingWorkspace.markDiscarded(context, directory)
+                RecordingWorkspace.io.execute {
+                    if (directory.deleteRecursively()) RecordingWorkspace.clearSessionMarkers(context, directory)
+                    DiveLog.i(TAG, "Deleted recording session: $directory")
+                }
+                return
+            }
             sessionDirectory?.let { directory ->
-                runCatching { directory.deleteRecursively() }
-                    .onSuccess { Log.i(TAG, "Deleted private recording session: $directory") }
+                // Renamed first, so a process death mid-delete can never let recovery publish it.
+                val doomed = File(directory.parentFile, "$DISCARDED_SESSION_PREFIX${directory.name}")
+                    .takeIf { directory.renameTo(it) } ?: directory
+                runCatching { doomed.deleteRecursively() }
+                    .onSuccess { DiveLog.i(TAG, "Deleted private recording session: $directory") }
                     .onFailure { error -> Log.e(TAG, "Could not delete recording session", error) }
             }
             return
         }
         if (segments.isEmpty()) {
-            Log.w(TAG, "Stop requested but the recording session has no valid segments")
-            sessionDirectory?.deleteRecursively()
+            // An echoed Stop on an idle controller (the phantom-REC guard) is not a failure.
+            if (sessionDirectory != null) Log.w(TAG, "Stop requested but the recording session has no valid segments")
+            sessionDirectory?.let { directory -> RecordingWorkspace.io.execute { directory.deleteRecursively() } }
             return
         }
 
         recordingFinalizeExecutor.execute {
-            val result = if (preparedReview?.isFile == true && preparedReview.length() > 0L)
-                RecordingSessionMuxer.publishPreparedFile(context, preparedReview, displayName, saveLocation)
-            else RecordingSessionMuxer.publish(context, segments, displayName, saveLocation)
+            val review = preparedReview?.takeIf { it.isFile && it.length() > 0L }
+            // 48/100 fps Slow Motion selects its frames now. If that fails the take is still
+            // saved, at its recorded 60/120 fps clock.
+            val export = if (!needsCadenceExport) null else
+                exportFrameSelectedSession(sessionDirectory, review, segments, cadenceFps, cadencePlaybackFps,
+                    cadenceSourceBitrateBps)
+                    .onFailure { error ->
+                        Log.e(TAG, "Slow-motion frame selection failed; saving the recorded clip", error)
+                        ContextCompat.getMainExecutor(context).execute {
+                            reportRuntimeFailure("Playback speed could not be changed. The clip is available at its recorded speed.")
+                        }
+                    }
+                    .getOrNull()
+            // One clip per session. If a multi-segment join fails (a kept take without an MP4
+            // index), publishSession saves every take on its own instead of keeping them private.
+            val result = (export ?: review)?.let { file ->
+                RecordingSessionMuxer.publishPreparedFile(context, file, displayName, saveLocation)
+                    .map { uri -> listOf(displayName to uri) }
+            } ?: RecordingSessionMuxer.publishSession(context, segments, displayName, saveLocation)
             result
-                .onSuccess { uri ->
-                    sessionDirectory?.deleteRecursively()
-                    Log.i(TAG, "Recording session published to ${saveLocation.relativePath}: $uri")
-                    metadataSnapshot?.let {
-                        writeMetadataSidecar(displayName, saveLocation, it)
+                .onSuccess { clips ->
+                    sessionDirectory?.let { directory ->
+                        if (directory.deleteRecursively()) RecordingWorkspace.clearSessionMarkers(context, directory)
+                    }
+                    for ((name, uri) in clips) {
+                        DiveLog.i(TAG, "Recording session published to ${saveLocation.relativePath}: $uri")
+                        metadataSnapshot?.let {
+                            writeMetadataSidecar(name, saveLocation, it)
+                        }
                     }
                 }
                 .onFailure { error ->
@@ -5703,6 +6800,58 @@ class CameraRuntimeController(
                         error,
                     )
                 }
+        }
+    }
+
+    /**
+     * Save-time frame selection for 48/100 fps Slow Motion (legacy contract): keep the selected
+     * share of real frames from the 60/120 fps source, encode them once at the playback rate,
+     * then give them an exact playback clock without another encode. Video only, as in legacy.
+     * An explicit Video bitrate keeps its source's budget per frame through that encode.
+     * Runs on [recordingFinalizeExecutor]; Media3 runs on main. Save owns the converter, so
+     * changing mode or leaving the camera does not cancel a saved clip.
+     */
+    private fun exportFrameSelectedSession(
+        directory: File?,
+        review: File?,
+        segments: List<File>,
+        cadenceFps: Int,
+        playbackFps: Double,
+        sourceBitrateBps: Int?,
+    ): Result<File> = runCatching {
+        val workspace = checkNotNull(directory) { "Recording workspace is missing" }
+        val input = review ?: File(checkNotNull(RecordingSessionMuxer.buildReview(
+            segments, File(workspace, "review.mp4"),
+        ).getOrThrow().path))
+        val completion = java.util.concurrent.CompletableFuture<Result<File>>()
+        ContextCompat.getMainExecutor(context).execute {
+            runCatching {
+                HighSpeedVideoTranscoder(context).transcode(
+                    inputFile = input,
+                    outputFile = File(workspace, "export-${cadenceFps}fps.mp4"),
+                    effectiveCaptureFps = cadenceFps,
+                    sourceCaptureFps = SlowMotionRecordingPolicy.sourceFrameRate(cadenceFps),
+                    playbackFps = playbackFps,
+                    sourceVideoBitrateBps = sourceBitrateBps,
+                    onCompleted = { completion.complete(it) },
+                )
+            }.onFailure { completion.complete(Result.failure(it)) }
+        }
+        val encoded = completion.get().getOrThrow()
+        // A 60 -> 48 selection keeps alternating source intervals; an index-only edit (or, for a
+        // layout it does not know, a remux) evens them out. If that fails, the converter's own clock
+        // already plays the right frames at the right rate.
+        SlowMotionMp4Clock.readVideoTiming(encoded).mapCatching { timing ->
+            val clock = frameClockFor(playbackFps)
+            val ranks = presentationRanks(timing.presentationTicks)
+            Mp4IndexEditor.retime(encoded, Mp4IndexEditor.Clock.Exact(clock, ranks)).recoverCatching { error ->
+                DiveLog.i(TAG, "Frame-selected export timing requires a full remux: ${error.message}")
+                RecordingSessionMuxer.retimeToFrameClock(encoded, File(workspace, "export-${cadenceFps}fps-retimed.mp4"),
+                    clock, ranks).getOrThrow()
+            }.getOrThrow()
+        }.getOrElse { error ->
+            Log.w(TAG, "Frame-selected export keeps the converter's frame clock", error)
+            encoded
         }
     }
 
@@ -5814,6 +6963,10 @@ class CameraRuntimeController(
                 videoCaptureLens = selectedLensValue(latestState),
                 galaxyS24VideoModes = Build.MANUFACTURER.equals("samsung", ignoreCase = true) &&
                     Build.MODEL.startsWith("SM-S921", ignoreCase = true),
+                // Samsung Pro Video records FHD/UHD 60 Log on the S25; other phones keep 30 fps.
+                nativeLogFrameRates = if (Build.MANUFACTURER.equals("samsung", ignoreCase = true) &&
+                    Build.MODEL.startsWith("SM-S931", ignoreCase = true)) setOf(30, 60) else setOf(30),
+                highSpeedManualControls = SamsungSlowMotionPolicy.manualControls(Build.MANUFACTURER, Build.MODEL, HIGH_SPEED_FPS_MIN),
                 isoMin = isoRange?.lower,
                 isoMax = isoRange?.upper,
                 exposureMinNs = if (exposureRange != null) shutterFloorNs else null,
@@ -5831,6 +6984,7 @@ class CameraRuntimeController(
                 availableVideoFrameRates = videoFrameRates,
                 enforceResolutionList = true,
                 timeLapseResolutions = timeLapseSizes,
+                videoBitrateRangeBps = videoBitrateCatalogRange,
                 availableVideoResolutions = ratesBySize.keys.toList(),
                 availablePhotoResolutions = photoSizesForSelectedLens(output = stillCaptureOutput(currentValue(latestState, ".save_format"))).keys.toList(),
                 encodedPhotoFormats = if (Build.VERSION.SDK_INT >= 29) buildList {
@@ -5846,7 +7000,7 @@ class CameraRuntimeController(
                 rawJpegCaptureSupported = ImageCapture.OUTPUT_FORMAT_RAW_JPEG in cameraXOutputFormats,
             )
             sensorColorCalibration = runCatching { readSensorColorCalibration(chars) }.getOrNull()
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Camera capabilities probed: $caps (vendorEv=${vendorEvRange?.contentToString()} " +
                     "vendorExp=${vendorExposureRange?.contentToString()} evStep=$evStep " +
@@ -5891,6 +7045,8 @@ class CameraRuntimeController(
         if (fps == null || fps < 60 || fps !in discoveredUhdRates ||
             state.activeMode !in setOf(CameraModeId.Video, CameraModeId.ProVideo, CameraModeId.SlowMotion) ||
             desiredResolutionValue(state) != "UHD 4K") return null
+        // Native LOG owns its session at every rate it records (UHD 60 on qualifying phones).
+        if (state.activeMode != CameraModeId.SlowMotion && currentValue(state, ".log") == "On") return null
         return verifiedUhdByLens[selectedLensValue(state) to uhdRecordingOptions(state)]?.get(fps)
     }
 
@@ -5926,7 +7082,7 @@ class CameraRuntimeController(
                     label to "${profile.videoFrameWidth}x${profile.videoFrameHeight}@${profile.videoFrameRate}"
                 }
         }.orEmpty()
-        Log.i(
+        DiveLog.i(
             TAG,
             "High-speed capability inputs cameraId=${Camera2CameraInfo.from(cameraInfo).cameraId}: " +
                 "cameraXQualities=$highSpeedQualities camcorderProfiles=$camcorderHighSpeedProfiles",
@@ -5970,7 +7126,7 @@ class CameraRuntimeController(
                 if (cameraInfo.isSessionConfigSupported(grouped)) cameraInfo.getSupportedFrameRateRanges(grouped)
                 else emptySet()
             } catch (error: RuntimeException) {
-                Log.d(TAG, "Feature group unavailable for $label on camera ${info.cameraId}", error)
+                DiveLog.d(TAG, "Feature group unavailable for $label on camera ${info.cameraId}", error)
                 emptySet()
             }
             val normalRanges = groupedRanges.ifEmpty {
@@ -6057,7 +7213,7 @@ class CameraRuntimeController(
         ratesByResolution["UHD 4K"] = (existingUhd + selectable.keys).distinct().sorted()
         ratesByResolution.entries.removeAll { it.value.isEmpty() }
         val resolutions = ratesByResolution.keys.toList()
-        Log.i(
+        DiveLog.i(
             TAG,
             "Recorder capabilities cameraId=${Camera2CameraInfo.from(cameraInfo).cameraId}: " +
                 "resolutions=$resolutions lens=${key.third} physical=${key.second} fpsByResolution=$ratesByResolution",
@@ -6101,7 +7257,7 @@ class CameraRuntimeController(
         candidateIds.forEach { cameraId ->
             val chars = runCatching { manager.getCameraCharacteristics(cameraId) }
                 .onFailure { error ->
-                    Log.d(
+                    DiveLog.d(
                         TAG,
                         "8K cameraId=$cameraId characteristics inaccessible: ${error.message}",
                     )
@@ -6134,7 +7290,7 @@ class CameraRuntimeController(
             }
             val advertisedRates = (vendorRates + publicRates).distinct().sorted()
             val supportedRates = advertisedRates.filter { fps -> encoderSupportsEightK(fps) }
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "8K capability cameraId=$cameraId listed=${cameraId in manager.cameraIdList} " +
                     "publicMediaRecorder=$publicEightK vendorRates=$vendorRates " +
@@ -6167,7 +7323,7 @@ class CameraRuntimeController(
             val label = highSpeedResolutionLabel(size) ?: return@forEach
             val rates = runCatching { streamMap.getHighSpeedVideoFpsRangesFor(size) }
                 .getOrDefault(emptyArray())
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Camera2 constrained ranges ${size.width}x${size.height}: " +
                     rates.contentToString(),
@@ -6179,7 +7335,7 @@ class CameraRuntimeController(
                 .forEach { fps -> ratesByLabel.getOrPut(label) { linkedSetOf() } += fps }
         }
         return ratesByLabel.mapValues { (_, rates) -> rates.sorted() }.also { result ->
-            Log.i(TAG, "Camera2 + encoder high-speed intersection: $result")
+            DiveLog.i(TAG, "Camera2 + encoder high-speed intersection: $result")
         }
     }
 
@@ -6205,6 +7361,152 @@ class CameraRuntimeController(
     private fun encoderSupportsVideoRate(size: Size, fps: Int): Boolean =
         encoderSupports(size, fps, MediaFormat.MIMETYPE_VIDEO_AVC) ||
             encoderSupports(size, fps, MediaFormat.MIMETYPE_VIDEO_HEVC)
+
+    // ── Video bitrate ───────────────────────────────────────────────────────────────────
+    // Auto (null) leaves every route on its own rate, exactly as the legacy app recorded. An
+    // explicit choice is a real-time target in whole Mbit/s, clamped into the window of the
+    // encoder for the actual codec, size and rate, then narrowed to the Int the encoders take.
+
+    /** Bit-rate windows by (size, fps, MIME); IntRange.EMPTY records an unknown window. Main thread only. */
+    private val encoderBitrateRanges = HashMap<Triple<Size?, Int, String>, IntRange>()
+
+    /** Window of the encoder Android picks for [mime]: the first that accepts [size] at [fps], else the first. */
+    private fun encoderBitrateRange(size: Size?, fps: Int, mime: String): IntRange? =
+        encoderBitrateRanges.getOrPut(Triple(size, fps, mime)) {
+            val candidates = videoEncoders.filter { mime in it.supportedTypes }.mapNotNull { codec ->
+                runCatching { codec.getCapabilitiesForType(mime).videoCapabilities }.getOrNull()
+            }
+            val chosen = candidates.firstOrNull { capabilities ->
+                size == null || runCatching {
+                    capabilities.areSizeAndRateSupported(size.width, size.height, fps.toDouble())
+                }.getOrDefault(false)
+            } ?: candidates.firstOrNull()
+            chosen?.bitrateRange?.let { IntRange(it.lower, it.upper) } ?: IntRange.EMPTY
+        }.takeUnless { it.isEmpty() }
+
+    /** The window both the AVC and HEVC encoders accept; the Options ladder hides rungs outside it. */
+    private val videoBitrateCatalogRange: IntRange? by lazy {
+        val fhd = Size(1920, 1080)
+        val windows = listOfNotNull(
+            encoderBitrateRange(fhd, 30, MediaFormat.MIMETYPE_VIDEO_AVC),
+            encoderBitrateRange(fhd, 30, MediaFormat.MIMETYPE_VIDEO_HEVC),
+        )
+        if (windows.isEmpty()) null
+        else (windows.maxOf { it.first }..windows.minOf { it.last }).takeUnless { it.isEmpty() }
+    }
+
+    /** Encoder target the CameraX Recorder was last built with; null while it keeps its own default. */
+    private var boundRecorderVideoBitrateBps: Int? = null
+    private var lastVideoBitrateNotice: String? = null
+
+    /** The chosen Video bitrate in bit/s; null for Auto. Pinned for the length of a recording session. */
+    private fun requestedVideoBitrateBps(state: CameraState): Long? =
+        if (recordingSessionActive) sessionRequestedVideoBitrateBps
+        else CameraCatalog.videoBitrateMbps(currentValue(state, ".video_bitrate"))?.let { it.toLong() * 1_000_000L }
+
+    private fun clampedVideoBitrateBps(requestedBps: Long, mime: String, size: Size?, fps: Int): Int {
+        val window = encoderBitrateRange(size, fps, mime)
+        return VideoDynamicRangePolicy.clampToEncoderBps(requestedBps, window?.first, window?.last)
+    }
+
+    private fun videoMime(codec: TimeLapseVideoCodec): String =
+        if (codec == TimeLapseVideoCodec.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+
+    private data class CameraXRecorderFormat(val mime: String, val size: Size?, val fps: Int)
+
+    /** Codec, nominal frame and encode rate of the CameraX Recorder; shared by the bind and the graph key. */
+    private fun isUhdHighRate(size: Size?, fps: Int): Boolean =
+        fps >= 50 && size != null && size.width.toLong() * size.height >= 3840L * 2160L
+
+    private fun cameraXRecorderFormat(state: CameraState, resolution: String?): CameraXRecorderFormat {
+        // Only Video/ProVideo set a target frame rate on VideoCapture; every other recorder runs at 30.
+        val fps = CameraCatalog.captureFrameRateFps(currentValue(state, ".frame_rate"))
+            ?.takeIf { state.activeMode == CameraModeId.Video || state.activeMode == CameraModeId.ProVideo }
+            ?: 30
+        val size = VideoDynamicRangePolicy.nominalVideoSize(resolution)?.let { (width, height) -> Size(width, height) }
+        // HDR lets CameraX pick the 10-bit codec (HEVC); LOG is recorded natively. SDR follows the
+        // mode's Video format, as in the legacy app (Pro Video has none and records AVC), and
+        // falls back to AVC where HEVC cannot encode this size/rate.
+        val hevc = when (resolvedSessionHdrLogMode(state)) {
+            "HDR", "LOG" -> true
+            // Owner decision (3 Dec 2026): Pro Video records UHD 50/60 fps in HEVC, as Samsung Camera does.
+            else -> (currentValue(state, ".video_format")?.startsWith("HEVC") == true ||
+                (state.activeMode == CameraModeId.ProVideo && isUhdHighRate(size, fps))) &&
+                (if (size != null) encoderSupports(size, fps, MediaFormat.MIMETYPE_VIDEO_HEVC) else hasHevcEncoder)
+        }
+        return CameraXRecorderFormat(
+            if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC, size, fps,
+        )
+    }
+
+    /**
+     * Explicit target for the CameraX Recorder; null for Auto and whenever [state] binds no
+     * VideoCapture (stills, Hyperlapse, direct Camera2 recorders). Side-effect free: the graph key
+     * reads it on every applyState.
+     */
+    private fun cameraXVideoBitrateBps(state: CameraState, format: CameraXRecorderFormat? = null): Int? {
+        val requested = requestedVideoBitrateBps(state) ?: return null
+        if (state.activeMode.captureType == CameraCaptureType.Photo ||
+            state.activeMode == CameraModeId.Hyperlapse || isDirectCamera2Selection(state)
+        ) return null
+        val recorder = format ?: cameraXRecorderFormat(state, desiredResolutionValue(state))
+        return clampedVideoBitrateBps(requested, recorder.mime, recorder.size, recorder.fps)
+    }
+
+    /**
+     * Explicit target for a prepared recorder. Null keeps the route's own rate: Auto, native LOG,
+     * and the S24's vendor-fixed UHD routes (3x UHD60 and Samsung UHD slow motion).
+     */
+    private fun preparedVideoBitrateBps(state: CameraState, selection: PreparedCamera2Recorder.Config): Int? {
+        val requested = requestedVideoBitrateBps(state) ?: return null
+        if (selection.nativeLog || selection.uhdProfile?.samsungSlowMotion == true ||
+            (selection.uhdProfile == null && selection.regularUhd)
+        ) return null
+        return clampedVideoBitrateBps(requested, videoMime(selection.codec), selection.size,
+            selection.highSpeedFps ?: selection.playbackFps)
+    }
+
+    /** Explicit target for the direct 8K recorder; null keeps its 100 Mb/s, which LOG always does. */
+    private fun eightKVideoBitrateBps(state: CameraState, fps: Int, hdrLogMode: String): Int? {
+        if (hdrLogMode == "LOG") return null
+        val requested = requestedVideoBitrateBps(state) ?: return null
+        return clampedVideoBitrateBps(requested, MediaFormat.MIMETYPE_VIDEO_HEVC, EIGHT_K_SIZE, fps)
+    }
+
+    /**
+     * Says once, visibly, when this phone's encoder cannot take the chosen Video bitrate exactly.
+     * Called only where a recorder is built, never from the graph key. A notice, not a runtime
+     * failure: the take still records, at the nearest rate the encoder accepts.
+     */
+    private fun noteVideoBitrateLimit(mime: String, size: Size?, fps: Int, appliedBps: Int?) {
+        val requested = requestedVideoBitrateBps(latestState)
+        val notice = if (requested == null || appliedBps == null) null else when {
+            encoderBitrateRange(size, fps, mime) == null -> if (latestState.capabilities == null) null else
+                "Video bitrate ${requested / 1_000_000L} Mbps could not be checked against this phone's encoder."
+            appliedBps.toLong() != requested ->
+                "Video bitrate limited to ${appliedBps / 1_000_000} Mbps by this phone's encoder."
+            else -> null
+        }
+        if (notice == lastVideoBitrateNotice) return
+        lastVideoBitrateNotice = notice
+        if (notice == null) return
+        Log.w(TAG, notice)
+        CameraPipelineTelemetry.recordBindWarning(notice)
+        ContextCompat.getMainExecutor(context).execute {
+            onCameraCommand?.invoke(CameraCommand.ReportRuntimeFailure(notice))
+        }
+    }
+
+    /** One line per segment start: the encoder target its recorder uses. */
+    private fun logSegmentVideoBitrate() {
+        val (route, bps) = when {
+            usesPreparedRecorder(latestState) -> "prepared" to preparedRecorder.config?.videoBitrateBps
+            isEightKSelection(latestState) -> "8K" to CameraCatalog.captureFrameRateFps(currentValue(latestState, ".frame_rate"))
+                ?.let { fps -> eightKVideoBitrateBps(latestState, fps, resolvedHdrLogMode(latestState)) }
+            else -> "CameraX" to boundRecorderVideoBitrateBps
+        }
+        DiveLog.i(TAG, "Segment video bitrate: route=$route target=${bps?.let { "$it bps" } ?: "route default"}")
+    }
 
     private fun highSpeedResolutionLabel(size: Size): String? = when (size.width to size.height) {
         1280 to 720 -> "HD 720p"
@@ -6252,7 +7554,7 @@ class CameraRuntimeController(
             frontCameraId?.let { fId ->
                 frontCameraMinFocusDistance = cameraManager.getCameraCharacteristics(fId)
                     .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                Log.d(TAG, "Front camera $fId minFocusDistance=$frontCameraMinFocusDistance")
+                DiveLog.d(TAG, "Front camera $fId minFocusDistance=$frontCameraMinFocusDistance")
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -6322,7 +7624,7 @@ class CameraRuntimeController(
                 deviceMinFocusDistance = (backLensAssignments["1x"] ?: profile.physicalLenses.maxByOrNull { lens ->
                     lens.minFocusDistance
                 })?.minFocusDistance ?: 0f
-                Log.d(
+                DiveLog.d(
                     TAG,
                     "Detected back lenses: ${
                         backLensAssignments.entries.joinToString { (label, lens) ->
@@ -6339,7 +7641,7 @@ class CameraRuntimeController(
                         val minFd = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
                         val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                         val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
-                        Log.d(
+                        DiveLog.d(
                             TAG,
                             "DIAG [$label] camId=$camId focal=${focalLengths?.toList()} minFocusDist=$minFd afModes=${afModes?.toList()} hwLevel=$hwLevel vendorRange=${lens.vendorFocusLensRange} transport=${lensFocusCapabilities[label]?.transport}",
                         )
@@ -6352,7 +7654,7 @@ class CameraRuntimeController(
                     val logicalChars = cameraManager.getCameraCharacteristics(profile.logicalCameraId)
                     val afModes = logicalChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
                     val minFd = logicalChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
-                    Log.d(TAG, "DIAG [logical] camId=${profile.logicalCameraId} minFocusDist=$minFd afModes=${afModes?.toList()}")
+                    DiveLog.d(TAG, "DIAG [logical] camId=${profile.logicalCameraId} minFocusDist=$minFd afModes=${afModes?.toList()}")
                 } catch (_: Exception) {}
                 // Front camera diagnostics
                 frontCameraId?.let { fId ->
@@ -6361,7 +7663,7 @@ class CameraRuntimeController(
                         val afModes = fChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
                         val minFd = fChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
                         val focalLengths = fChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                        Log.d(TAG, "DIAG [front] camId=$fId focal=${ focalLengths?.toList() } minFocusDist=$minFd afModes=${afModes?.toList()}")
+                        DiveLog.d(TAG, "DIAG [front] camId=$fId focal=${ focalLengths?.toList() } minFocusDist=$minFd afModes=${afModes?.toList()}")
                     } catch (_: Exception) {}
                 }
                 // ── Report detected lenses back to the UI state ──
@@ -6408,7 +7710,7 @@ class CameraRuntimeController(
         if (backLensAssignments.containsKey("3x")) lenses.add("3x")
         if (backLensAssignments.containsKey("5x")) lenses.add("5x")
         if (frontCameraId != null) lenses.add("front")
-        Log.d(TAG, "Detected lenses for UI: $lenses")
+        DiveLog.d(TAG, "Detected lenses for UI: $lenses")
         onDetectedLenses?.invoke(lenses)
         reportCameraCapabilities()
     }
@@ -6446,9 +7748,11 @@ class CameraRuntimeController(
             if (exposure.isExposureCompensationSupported && exposure.exposureCompensationStep.toFloat() > 0f) {
                 val index = kotlin.math.round(ev / exposure.exposureCompensationStep.toFloat()).toInt()
                     .coerceIn(exposure.exposureCompensationRange.lower, exposure.exposureCompensationRange.upper)
-                if (appliedBokehExposure != index) {
-                    appliedBokehExposure = index
-                    if (exposure.exposureCompensationIndex != index) boundCamera.cameraControl.setExposureCompensationIndex(index)
+                // CameraX moves the state index only when it accepts a write (not while the camera
+                // is inactive), so the state itself is the latch: a dropped write is retried on the
+                // next state, and a quick X -> Y -> X still lands on X.
+                if (exposure.exposureCompensationIndex != index) {
+                    boundCamera.cameraControl.setExposureCompensationIndex(index)
                 }
             }
             return
@@ -6514,15 +7818,32 @@ class CameraRuntimeController(
             val capability = selectedFocusCapability(cameraState)
             val travel = capability?.let { lensCalibration(it).travel }
             val dial = signature.manualFocus.toDouble().coerceIn(0.0, 1.0)
-            if (travel != null && commandFocusDistance(travel.diopters(dial))) {
+            if (travel != null && commandFocusDistance(travel.diopters(dial, focusSlewResidualFor(dial)))) {
                 lastAppliedSessionSignature = signature
                 lensFocusApplied = signature.manualFocus
                 if (Log.isLoggable(TAG, Log.DEBUG)) {
-                    Log.d(TAG, "wheelFocus ${signature.manualFocus}")
+                    DiveLog.d(TAG, "wheelFocus ${signature.manualFocus}")
                 }
                 return
             }
             // No session to write to — fall through and rebuild properly.
+        }
+
+        if (!force && previous != null && afFollowActive && nativeFocusActive &&
+            previous.copy(filter = signature.filter, waterPressureKpa = signature.waterPressureKpa,
+                atmosphericPressureKpa = signature.atmosphericPressureKpa) == signature) {
+            // The same cheap update the autofocus path always had for a depth or filter tick,
+            // written into our cached request instead of rebuilding it.
+            val session = cam2Session
+            val builder = focusRampBuilder?.takeIf { focusRampSession === session }
+            if (session != null && builder != null && runCatching {
+                    populateSessionLook(builder, cameraState, boundCamera)
+                    session.setRepeatingRequest(builder.build(), sessionCaptureCallback, cameraRequestHandler)
+                }.isSuccess
+            ) {
+                lastAppliedSessionSignature = signature
+                return
+            }
         }
 
         if (!force && previous != null && !nativeFocusActive &&
@@ -6545,6 +7866,9 @@ class CameraRuntimeController(
         applyZoom(cameraState, boundCamera)
         if (isManualFocus) {
             // Leaving auto: forget the held plane, the dial owns focus again.
+            afFollowActive = false
+            afFollowCapability = null
+            nativeZoomOverride = null
             afSearchGen++
             afPullActive = false
             afLocked = false
@@ -6567,7 +7891,17 @@ class CameraRuntimeController(
             cameraRequestHandler.post { startAutofocusTracking("entered auto") }
         }
 
-        if (isManualFocus) {
+        if (afFollowActive && !isManualFocus && !afFollowAllowed(cameraState)) {
+            // The mode changed under the eased follow (a still mode, a prepared recorder): the
+            // camera library must own this request, so focus goes back to the camera here.
+            afFollowActive = false
+            afFollowCapability = null
+            nativeZoomOverride = null
+            afHoldDiopters = null
+            afTracking = true
+            afLockEligibleAtMs = SystemClock.elapsedRealtime() + AF_LOCK_SETTLE_MS
+        }
+        if (isManualFocus || afFollowActive) {
             // ── NATIVE MODE: one writer, and it must be this one ─────────
             // Our own repeating request is what actually moves the lens between frames. Routing
             // focus through CameraX's option bundle instead looked right in the logs but only
@@ -6597,7 +7931,7 @@ class CameraRuntimeController(
             if (nativeFocusActive) {
                 nativeFocusActive = false
                 boundCamera.cameraControl.cancelFocusAndMetering()
-                Log.d(TAG, "Returning to CameraX control — forced re-establish")
+                DiveLog.d(TAG, "Returning to CameraX control — forced re-establish")
             }
         }
         lastAppliedSessionSignature = signature
@@ -6608,7 +7942,7 @@ class CameraRuntimeController(
     @Volatile private var pendingMacroStop: Boolean = false
     private val macroStopRebindRunnable = Runnable {
         if (pendingMacroStop != boundMacroStop) {
-            Log.d(TAG, "Macro stop " + (if (pendingMacroStop) "engaged" else "released") + " — rebinding session")
+            DiveLog.d(TAG, "Macro stop " + (if (pendingMacroStop) "engaged" else "released") + " — rebinding session")
             bindCamera(force = true)
         }
     }
@@ -6687,6 +8021,17 @@ class CameraRuntimeController(
             !usesPreparedRecorder(state)
 
     /**
+     * One frame of the selected capture rate. With AE off the HAL takes the frame rate from
+     * SENSOR_FRAME_DURATION alone: left unset, the S25 ran every stream at 60 fps under a 30 fps
+     * recording (measured 59.4 fps). Truncated like the HAL's own durations (16666666, 33333333).
+     */
+    private fun cinematicFramePeriodNs(state: CameraState): Long? {
+        if (!CINEMATIC_FRAME_PIN) return null
+        val fps = CameraCatalog.captureFrameRateFps(currentValue(state, ".frame_rate")) ?: return null
+        return if (fps > 0) 1_000_000_000L / fps else null
+    }
+
+    /**
      * Analysis-thread step of the cinematic exposure loop (see [CinematicExposureController]).
      * Cost: one 768-sample meter plus O(1) control math per analysis frame.
      */
@@ -6728,9 +8073,17 @@ class CameraRuntimeController(
             isoMax = minOf(isoRange.upper, CINEMATIC_ISO_CEILING).coerceAtLeast(isoRange.lower),
             exposureMinNs = exposureRange.lower,
             exposureMaxNs = exposureRange.upper,
-            framePeriodNs = 1_000_000_000L / fps,
+            // A pinned frame keeps its length only while the shutter leaves the readout gap free.
+            framePeriodNs = (1_000_000_000L / fps).let {
+                if (CINEMATIC_FRAME_PIN) CinematicExposureController.longestShutterNs(it) else it
+            },
         )
-        val out = cinematicExposure.onFrame(meter, image.imageInfo.timestamp, limits, fps) ?: return
+        // The newest capture result's exposure stands for the metered frame's (a frame or two apart).
+        val frameIso = lastAeSensitivity
+        val frameNs = lastAeExposureNs
+        val frameLogExposure = if (frameIso != null && frameNs != null && frameIso > 0 && frameNs > 0L)
+            CinematicExposureController.log2(frameIso * (frameNs / 1e9)) else Double.NaN
+        val out = cinematicExposure.onFrame(meter, image.imageInfo.timestamp, limits, fps, frameLogExposure) ?: return
         cinematicExposureOutput = out
         cameraRequestHandler.post { applyCinematicExposureFast(out) }
     }
@@ -6742,12 +8095,13 @@ class CameraRuntimeController(
     private fun applyCinematicExposureFast(out: CinematicExposureController.Output) {
         val boundCamera = camera ?: return
         if (!cinematicExposureActive || cinematicExposureOutput != out || !cinematicExposureWanted(latestState)) return
+        val framePeriodNs = cinematicFramePeriodNs(latestState)
         if (nativeFocusActive) {
             val session = cam2Session
             val builder = focusRampBuilder?.takeIf { focusRampSession === session }
             if (session != null && builder != null) {
                 runCatching {
-                    CameraControls.writeExposure(Camera2RequestSink(builder), ExposurePlan.Manual(out.iso, out.exposureNs, null))
+                    CameraControls.writeExposure(Camera2RequestSink(builder), ExposurePlan.Manual(out.iso, out.exposureNs, framePeriodNs))
                     session.setRepeatingRequest(builder.build(), sessionCaptureCallback, cameraRequestHandler)
                 }.onFailure { Log.w(TAG, "Cinematic exposure update rejected", it) }
             } else submitNativeRepeatingRequest(latestState, boundCamera)
@@ -6758,6 +8112,7 @@ class CameraRuntimeController(
                 .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, out.iso)
                 .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, out.exposureNs)
+                .apply { framePeriodNs?.let { setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, it) } }
                 .build()
             Camera2CameraControl.from(boundCamera.cameraControl).addCaptureRequestOptions(options)
         }.onFailure { error -> Log.w(TAG, "Cinematic exposure update rejected", error) }
@@ -6769,6 +8124,11 @@ class CameraRuntimeController(
         characteristicsCache.getOrPut(cameraId) {
             context.getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId)
         }
+
+    /** Whether camera [cameraId] has a lens that moves; a fixed-focus camera reports no nearest distance. */
+    private fun lensFocuses(cameraId: String): Boolean = runCatching {
+        (characteristicsFor(cameraId).get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f
+    }.getOrDefault(true)
 
     private fun boundCameraId(boundCamera: Camera): String =
         Camera2CameraInfo.from(boundCamera.cameraInfo).cameraId
@@ -6846,10 +8206,13 @@ class CameraRuntimeController(
             ?.takeIf { evValue == CameraCatalog.EV_AUTO && isoValue == null && shutterNs == null && cinematicExposureActive && cameraX }
         val exposure: ExposurePlan = when {
             isoValue != null || shutterNs != null -> {
+                // Manual ISO with an automatic shutter pins one frame period too: an exposure latched
+                // from a slower rate must not stretch frames and lower the recorded rate.
                 val framePeriodNs = when {
-                    pipeline == LookPipeline.NativeLog -> NATIVE_LOG_FRAME_PERIOD_NS
-                    shutterNs != null -> CameraCatalog.videoShutterCapNs(cameraState)
-                    else -> null
+                    // Native LOG records at its selected rate (30 fps unless the phone qualifies 60).
+                    pipeline == LookPipeline.NativeLog -> 1_000_000_000L /
+                        (CameraCatalog.captureFrameRateFps(currentValue(cameraState, ".frame_rate"))?.takeIf { it > 0 } ?: 30)
+                    else -> CameraCatalog.videoShutterCapNs(cameraState)
                 }
                 val lensChars = selectedLensProfile(cameraState)?.physicalCameraId
                     ?.let { runCatching { characteristicsFor(it) }.getOrNull() } ?: chars
@@ -6862,7 +8225,7 @@ class CameraRuntimeController(
                     .coerceIn(exposureRange?.lower ?: 1L, ceiling.coerceAtLeast(exposureRange?.lower ?: 1L))
                 ExposurePlan.Manual(iso, ns, framePeriodNs)
             }
-            cinematic != null -> ExposurePlan.Manual(cinematic.iso, cinematic.exposureNs, null)
+            cinematic != null -> ExposurePlan.Manual(cinematic.iso, cinematic.exposureNs, cinematicFramePeriodNs(cameraState))
             else -> {
                 val userEv = if (evValue == CameraCatalog.EV_AUTO) 0.0 else evValue?.replace("+", "")?.toDoubleOrNull()
                 // Panorama's neutral point is 0.3 EV highlight-safe; its EV stays relative to it.
@@ -6926,6 +8289,9 @@ class CameraRuntimeController(
             torch = torch,
             stabilizationMode = stabilization,
             superSteady = currentValue(cameraState, ".super_steady") == "On" && SamsungSuperSteady.supported(chars),
+            // CameraX's own requests carry the rate from VideoCapture's session options; the bundle
+            // outlives a graph, so only requests the app builds on that session repeat it here.
+            samsungRecording = boundSamsungRecording.takeIf { pipeline == LookPipeline.NativeSession },
         )
     }
 
@@ -7173,7 +8539,7 @@ class CameraRuntimeController(
                 applyMaximumInformationLogControls(builder, cameraState)
                 val cam2Control = Camera2CameraControl.from(boundCamera.cameraControl)
                 cam2Control.setCaptureRequestOptions(builder.build())
-                Log.d(
+                DiveLog.d(
                     TAG,
                     "Camera2CameraControl fallback: zoom=${nativeZoomRatio(cameraState, boundCamera)} diopters=${manualFocusRequest.diopters} vendorLensPos=${manualFocusRequest.vendorLensPosition} vendorFocus=${manualFocusRequest.vendorFocusValue}",
                 )
@@ -7219,7 +8585,7 @@ class CameraRuntimeController(
             // Log.d are evaluated whether or not the line is ever written.
             if (Log.isLoggable(TAG, Log.DEBUG)) {
                 val capability = selectedFocusCapability(cameraState)
-                Log.d(
+                DiveLog.d(
                     TAG,
                     "Native focus applied: af=${if (manualFocusRequest == null) "auto" else "manual"} lens=${selectedLensValue(cameraState)} sessionCameraId=${session.device.id} zoom=${nativeZoomRatio(cameraState, boundCamera)} diopters=${manualFocusRequest?.diopters} minFocusDist=${capability?.minFocusDistance} transport=${capability?.transport} vendorLensPos=${manualFocusRequest?.vendorLensPosition} (norm=${manualFocusRequest?.normalizedFocus})",
                 )
@@ -7252,7 +8618,7 @@ class CameraRuntimeController(
                     CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
                 ),
             ).also { modes ->
-                Log.i(
+                DiveLog.i(
                     TAG,
                     "Log information-preserving request modes: nr=${modes.noiseReductionMode} " +
                         "edge=${modes.edgeMode} eis=${modes.videoStabilizationMode}",
@@ -7339,7 +8705,7 @@ class CameraRuntimeController(
         fun continueOnce(source: String) {
             if (generation != shutterAwbLockGeneration || !shutterAwbLockInFlight) return
             shutterAwbLockInFlight = false
-            Log.d(TAG, "Auto Shutter AWB locked ($source)")
+            DiveLog.d(TAG, "Auto Shutter AWB locked ($source)")
             action()
         }
 
@@ -7395,7 +8761,12 @@ class CameraRuntimeController(
 
     private fun capturePhoto() {
         if (cameraNeedsCooling()) return
-        if (prepareDeferredCaptureGraph { capturePhoto() }) return
+        // Like the video shutter, wait out a lens or graph change still coalescing: its rebind
+        // closes the outgoing camera under the capture ("Camera is closed") and the shot is lost.
+        // Stopping a panorama or cancelling an Expert sequence never waits, and a self-timer starts
+        // its countdown at once: only its shot waits, when the countdown ends.
+        val awaitGraph = !panoramaCaptureActive && expertSequenceKind == null && (currentValue(latestState, ".timer")?.removeSuffix("s")?.toLongOrNull() ?: 0L) <= 0L
+        if (prepareDeferredCaptureGraph(awaitGraphTransition = awaitGraph) { capturePhoto() }) return
         if (latestState.activeMode == com.mobiledivecontrol.core.CameraModeId.Panorama) {
             if (pendingPanoramaReview != null || latestState.panoramaReviewAvailable) {
                 Toast.makeText(context, "Choose Save or Delete", Toast.LENGTH_SHORT).show()
@@ -7424,7 +8795,9 @@ class CameraRuntimeController(
                     if (generation != photoTimerGeneration || latestState.activeMode != requestedMode) return
                     val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                     PhotoTimerState.remainingSeconds.intValue = ((remaining + 999) / 1000).toInt()
-                    if (remaining == 0L) beginPhotoCapture()
+                    if (remaining == 0L) {
+                        if (!prepareDeferredCaptureGraph(awaitGraphTransition = true) { beginPhotoCapture() }) beginPhotoCapture()
+                    }
                     else cameraRequestHandler.postDelayed(this, minOf(remaining, 100L))
                 }
             }
@@ -7513,7 +8886,7 @@ class CameraRuntimeController(
         // The retired guidance estimator must not race Samsung's direction/scan decisions.
         panoramaGravityRegistered = false
         panoramaSensorRegistered = false
-        Log.i(
+        DiveLog.i(
             TAG,
             "Samsung panorama started: direction=$panoramaDirection gyro=Samsung " +
                 "displayFallback=$panoramaGuideDisplayRotation",
@@ -7673,7 +9046,7 @@ class CameraRuntimeController(
                 PanoramaCaptureState.canStop.value = panoramaFrames.size >= 2
                 if (previewBitmap != null) updatePanoramaLiveThumbnail(generation)
                 if (PanoramaCaptureState.directionLocked.value) queuePanoramaComposition()
-                Log.d(
+                DiveLog.d(
                     TAG,
                     "Panorama stream frame ${panoramaFrames.size}: " +
                         "${frame.rawWidth}x${frame.rawHeight} raw=${file.length()} " +
@@ -7739,7 +9112,7 @@ class CameraRuntimeController(
                 }
             }
         }
-        Log.i(TAG, "Samsung panorama stop requested at $stoppedAt")
+        DiveLog.i(TAG, "Samsung panorama stop requested at $stoppedAt")
     }
 
     private fun queuePanoramaComposition(): PanoramaWork {
@@ -7760,7 +9133,7 @@ class CameraRuntimeController(
                     stitcher.append(frames[index])
                     // The full-resolution mosaic now owns these pixels; release disk space as we go.
                     frames[index].file.delete()
-                    Log.i(TAG, "Panorama composed frame=${index + 1} ms=${SystemClock.elapsedRealtime() - started}")
+                    DiveLog.i(TAG, "Panorama composed frame=${index + 1} ms=${SystemClock.elapsedRealtime() - started}")
                 }
             }.onFailure { work.failure = it; Log.e(TAG, "Panorama incremental composition failed", it) }
         }
@@ -7821,7 +9194,7 @@ class CameraRuntimeController(
                             DeferredPanoramaReviewAction.Delete -> discardPendingPanoramaReview(deleteFile = true)
                         }
                     }
-                    Log.i(TAG, "Panorama full-resolution review ready: frames=${frames.size} backgroundMs=${SystemClock.elapsedRealtime() - stoppedAt}")
+                    DiveLog.i(TAG, "Panorama full-resolution review ready: frames=${frames.size} backgroundMs=${SystemClock.elapsedRealtime() - stoppedAt}")
                 }.onFailure { error ->
                     val reviewWasStillVisible = deferredPanoramaReviewAction == null
                     deferredPanoramaReviewAction = null
@@ -8140,7 +9513,7 @@ class CameraRuntimeController(
         val crop = panoramaImageCrop(image)
         if (!panoramaBufferGeometryLogged) {
             panoramaBufferGeometryLogged = true
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Panorama source format=${image.format} geometry image=${image.width}x${image.height} " +
                     "crop=${image.cropRect} resolved=$crop " +
@@ -8151,21 +9524,31 @@ class CameraRuntimeController(
         val sampleHeight = (sampleWidth * crop.height.toFloat() / crop.width)
             .roundToInt()
             .coerceAtLeast(1)
-        val pixels = IntArray(sampleWidth * sampleHeight)
+        // Scratch arrays are confined to the single analysis executor that runs every caller;
+        // createBitmap(int[]) copies them, so reuse never aliases a published bitmap.
+        val pixelCount = sampleWidth * sampleHeight
+        if (panoramaSamplePixels.size < pixelCount) panoramaSamplePixels = IntArray(pixelCount)
+        if (panoramaSampleColumns.size < sampleWidth) panoramaSampleColumns = IntArray(sampleWidth)
+        val pixels = panoramaSamplePixels
+        val columns = panoramaSampleColumns
+        for (x in 0 until sampleWidth) {
+            columns[x] = crop.left +
+                (x * crop.width / sampleWidth).coerceAtMost(crop.width - 1)
+        }
         for (y in 0 until sampleHeight) {
             val sourceY = crop.top +
                 (y * crop.height / sampleHeight).coerceAtMost(crop.height - 1)
-            for (x in 0 until sampleWidth) {
-                val sourceX = crop.left +
-                    (x * crop.width / sampleWidth).coerceAtMost(crop.width - 1)
-                pixels[y * sampleWidth + x] = panoramaProfileArgb(
-                    reader.argb(sourceX, sourceY) ?: return null,
-                    dynamicRangeProfile,
-                )
+            val rowStart = y * sampleWidth
+            // Any missing pixel aborts the frame, exactly like the former per-pixel `?: return null`.
+            if (!reader.sampleRow(sourceY, columns, sampleWidth, pixels, rowStart)) return null
+            for (index in rowStart until rowStart + sampleWidth) {
+                pixels[index] = panoramaProfileArgb(pixels[index], dynamicRangeProfile)
             }
         }
         val sampled = Bitmap.createBitmap(
             pixels,
+            0,
+            sampleWidth,
             sampleWidth,
             sampleHeight,
             Bitmap.Config.ARGB_8888,
@@ -8282,7 +9665,7 @@ class CameraRuntimeController(
             detected.height * 2 >= reportedCrop.height
         val resolved = if (credible) detected else reportedCrop
         panoramaResolvedImageCrop = resolved
-        Log.i(
+        DiveLog.i(
             TAG,
             "Panorama populated RGBA bounds reported=$reportedCrop resolved=$resolved " +
                 "alphaByte=$alphaOffset confidence=$alphaConfidence",
@@ -8498,7 +9881,7 @@ class CameraRuntimeController(
             }
             ContextCompat.getMainExecutor(context).execute {
                 result.onSuccess { uri ->
-                    Log.i(TAG, "Panorama saved from review: uri=$uri")
+                    DiveLog.i(TAG, "Panorama saved from review: uri=$uri")
                     PanoramaCaptureState.message.value = "Panorama saved"
                     previewView?.announceForAccessibility("Panorama saved")
                     Toast.makeText(context, "Panorama saved", Toast.LENGTH_SHORT).show()
@@ -8542,7 +9925,7 @@ class CameraRuntimeController(
         }
         if (review != null && deleteFile) {
             PanoramaCaptureState.message.value = "Panorama deleted"
-            Log.i(TAG, "Staged panorama deleted: ${review.file.name}")
+            DiveLog.i(TAG, "Staged panorama deleted: ${review.file.name}")
             cameraRequestHandler.postDelayed({
                 if (pendingPanoramaReview == null) PanoramaCaptureState.message.value = ""
             }, 1_200L)
@@ -8649,7 +10032,7 @@ class CameraRuntimeController(
                         samsungPanoramaEngine = engine
                         samsungPanoramaEngineSignature = signature
                         if (previous !== engine) panoramaExecutor.execute { previous?.release() }
-                        Log.i(TAG, "Samsung panorama engine ready: $signature from ${engine.sourceApk}")
+                        DiveLog.i(TAG, "Samsung panorama engine ready: $signature from ${engine.sourceApk}")
                     } else {
                         panoramaExecutor.execute(engine::release)
                     }
@@ -8690,7 +10073,7 @@ class CameraRuntimeController(
                 panoramaDirectionPending = false
                 PanoramaCaptureState.direction.value = panoramaDirection
                 PanoramaCaptureState.directionLocked.value = direction != 0
-                Log.i(TAG, "Samsung panorama direction=$direction ($panoramaDirection)")
+                DiveLog.i(TAG, "Samsung panorama direction=$direction ($panoramaDirection)")
             }
         }
 
@@ -8785,7 +10168,7 @@ class CameraRuntimeController(
                                     300L,
                                 )
                             }
-                        Log.i(
+                        DiveLog.i(
                             TAG,
                             "Samsung panorama review ready: jpeg=${result.jpeg.size} " +
                                 "image=${result.imageSize.width}x${result.imageSize.height} " +
@@ -8831,7 +10214,11 @@ class CameraRuntimeController(
         if (cameraNeedsCooling()) return
         underwaterCaptureFrozen = underwaterModeEnabled(latestState)
         withShutterWhiteBalance {
-            if (cameraNeedsCooling()) return@withShutterWhiteBalance
+            if (cameraNeedsCooling()) {
+                releaseShutterWhiteBalance()
+                releaseUnderwaterCaptureFreeze()
+                return@withShutterWhiteBalance
+            }
             when (latestState.activeMode) {
                 com.mobiledivecontrol.core.CameraModeId.ExpertRaw -> captureExpertRawPhoto()
                 com.mobiledivecontrol.core.CameraModeId.Pro -> {
@@ -9559,7 +10946,7 @@ class CameraRuntimeController(
 
         val callback = object : ImageCapture.OnImageSavedCallback {
             override fun onCaptureStarted() {
-                Log.i(TAG, "Photo exposure started: mode=$capturedMode base=$baseName")
+                DiveLog.i(TAG, "Photo exposure started: mode=$capturedMode base=$baseName")
             }
 
             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
@@ -9584,7 +10971,7 @@ class CameraRuntimeController(
                         }
                         ContextCompat.getMainExecutor(context).execute {
                             result.onSuccess { uri ->
-                                Log.i(TAG, "Photo saved: mode=$capturedMode base=$baseName kind=${convertedFormat ?: captureOutput} uri=$uri")
+                                DiveLog.i(TAG, "Photo saved: mode=$capturedMode base=$baseName kind=${convertedFormat ?: captureOutput} uri=$uri")
                                 finishSuccess()
                             }.onFailure { error ->
                                 onError(ImageCaptureException(ImageCapture.ERROR_FILE_IO, "${convertedFormat ?: captureOutput} save failed", error))
@@ -9594,7 +10981,7 @@ class CameraRuntimeController(
                     return
                 }
                 val format = outputFileResults.imageFormat
-                Log.i(
+                DiveLog.i(
                     TAG,
                     "Photo saved: mode=$capturedMode base=$baseName format=$format " +
                         "kind=$captureOutput uri=${outputFileResults.savedUri}",
@@ -9745,7 +11132,7 @@ class CameraRuntimeController(
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }, null, null)
             }
-            Log.i(
+            DiveLog.i(
                 TAG,
                 "Capture metadata written for $mediaDisplayName to " +
                     "$METADATA_SIDECAR_RELATIVE_PATH: $uri",
@@ -9780,9 +11167,47 @@ class CameraRuntimeController(
         val clamped = requestedZoom.coerceIn(minZoom, maxZoom)
         val ratio = clamped.toFloat()
         if (lastAppliedZoomRatio?.let { kotlin.math.abs(it - ratio) < 0.001f } == true) return
-        val startRatio = zoomState?.zoomRatio ?: ratio
+        val followOwnsZoom = afFollowActive && nativeFocusActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val startRatio = (if (followOwnsZoom) nativeZoomOverride ?: lastAppliedZoomRatio else null)
+            ?: zoomState?.zoomRatio ?: ratio
         val ramp = ++zoomRampGeneration
         lastAppliedZoomRatio = ratio
+        if (followOwnsZoom && kotlin.math.abs(startRatio - ratio) > 0.15f) {
+            // The same 180 ms ease the camera library's request gets, written into our own
+            // request, so a lens button still glides while the eased follow owns the session.
+            nativeZoomOverride = startRatio
+            val startAt = SystemClock.uptimeMillis()
+            val tick = object : Runnable {
+                override fun run() {
+                    if (ramp != zoomRampGeneration) return
+                    if (camera !== boundCamera || !afFollowActive) {
+                        nativeZoomOverride = null
+                        if (camera === boundCamera) boundCamera.cameraControl.setZoomRatio(ratio)
+                        return
+                    }
+                    val t = ((SystemClock.uptimeMillis() - startAt) / 180f).coerceIn(0f, 1f)
+                    val eased = startRatio + (ratio - startRatio) * (t * t * (3f - 2f * t))
+                    nativeZoomOverride = if (t < 1f) eased else null
+                    val session = cam2Session
+                    val builder = focusRampBuilder?.takeIf { focusRampSession === session }
+                    val written = session != null && builder != null && runCatching {
+                        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, eased)
+                        session.setRepeatingRequest(builder.build(), sessionCaptureCallback, cameraRequestHandler)
+                    }.isSuccess
+                    if (!written) submitNativeRepeatingRequest(latestState, boundCamera)
+                    if (t < 1f) cameraRequestHandler.postDelayed(this, 16L)
+                    else {
+                        // Keep the camera library's zoom in step, then make sure ours is the request left running.
+                        boundCamera.cameraControl.setZoomRatio(ratio)
+                        cameraRequestHandler.postDelayed({
+                            if (afFollowActive && camera === boundCamera) submitNativeRepeatingRequest(latestState, boundCamera)
+                        }, 50L)
+                    }
+                }
+            }
+            cameraRequestHandler.post(tick)
+            return
+        }
         if (!nativeFocusActive && manualFocusRequestFor(cameraState) == null &&
             kotlin.math.abs(startRatio - ratio) > 0.15f) {
             val startAt = SystemClock.uptimeMillis()
@@ -9801,7 +11226,7 @@ class CameraRuntimeController(
         boundCamera.cameraControl.setZoomRatio(ratio).addListener(
             {
                 if (lastAppliedZoomRatio == ratio) {
-                    Log.d(TAG, "Logical camera zoom/lens route applied: ${selectedLensValue(cameraState)} ratio=$ratio")
+                    DiveLog.d(TAG, "Logical camera zoom/lens route applied: ${selectedLensValue(cameraState)} ratio=$ratio")
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -9837,7 +11262,7 @@ class CameraRuntimeController(
                 vendorFocusLensPositionKey()?.let { key -> trySetVendorOption(builder, key, pos) }
             }
             lastCommandedLensPos = vendorLensPosition
-            Log.d(TAG, "CameraX manual focus: vendorLensPos=$vendorLensPosition norm=${manualFocusRequest.normalizedFocus}")
+            DiveLog.d(TAG, "CameraX manual focus: vendorLensPos=$vendorLensPosition norm=${manualFocusRequest.normalizedFocus}")
         }
 
         // --- Effect mode ---
@@ -10030,11 +11455,42 @@ class CameraRuntimeController(
             com.mobiledivecontrol.core.CameraPipeline.HighSpeed, com.mobiledivecontrol.core.CameraPipeline.RegularUhd)
 
     /** The live preview graph only cares whether direct constrained capture is armed. */
-    private fun frameRateSessionKey(cameraState: CameraState): String? =
-        previewFrameRateSessionKey(
-            currentValue(cameraState, ".frame_rate"),
-            isDirectCamera2Selection(cameraState),
-        )
+    private fun frameRateSessionKey(cameraState: CameraState): String? {
+        val detachedRecorder = isDirectCamera2Selection(cameraState)
+        val key = previewFrameRateSessionKey(currentValue(cameraState, ".frame_rate"), detachedRecorder)
+        // Auto FPS is a repeating-request choice, except for the graphs that declare one fixed rate
+        // to Samsung's HAL (HDR recorded straight into the encoder, SDR at 60 fps): there it selects the graph.
+        return if (DIRECT_HDR_DEVICE && !detachedRecorder && key != null &&
+            (directHdrVariableRate(cameraState) || declaredSdrVariableRate(cameraState))) {
+            "$key-auto"
+        } else key
+    }
+
+    /** Auto FPS varies the rate of a 16:9 HDR CameraX video, the only graph that can record direct. */
+    private fun directHdrVariableRate(cameraState: CameraState): Boolean {
+        val mode = cameraState.activeMode
+        if (mode != com.mobiledivecontrol.core.CameraModeId.Video &&
+            mode != com.mobiledivecontrol.core.CameraModeId.ProVideo) return false
+        val fps = CameraCatalog.captureFrameRateFps(currentValue(cameraState, ".frame_rate")) ?: return false
+        return autoFpsAllowsVariable(cameraState, fps) && currentValue(cameraState, ".aspect_ratio") == "16:9" &&
+            resolvedSessionHdrLogMode(cameraState) == "HDR"
+    }
+
+    /** Auto FPS varies the rate of an unstabilized 16:9 SDR CameraX video that would otherwise declare 60 fps. */
+    private fun declaredSdrVariableRate(cameraState: CameraState): Boolean {
+        val mode = cameraState.activeMode
+        if (mode != com.mobiledivecontrol.core.CameraModeId.Video &&
+            mode != com.mobiledivecontrol.core.CameraModeId.ProVideo) return false
+        val fps = CameraCatalog.captureFrameRateFps(currentValue(cameraState, ".frame_rate")) ?: return false
+        return autoFpsAllowsVariable(cameraState, fps) && DirectHdrPolicy.declaredSdrFps(
+            allowed = DECLARED_SDR_DEVICE,
+            sdr = resolvedSessionHdrLogMode(cameraState) == "Off",
+            uncropped16x9Video = currentValue(cameraState, ".aspect_ratio") == "16:9",
+            stabilized = stabilizationGraphKey(cameraState) != "Off",
+            fps = fps,
+            variableRate = false,
+        ) != null
+    }
 
     private fun highSpeedResolutionSize(value: String?): Size? = when (value) {
         "HD 720p" -> Size(1280, 720)
@@ -10161,7 +11617,7 @@ class CameraRuntimeController(
     /** Some extension sessions expose only Preview and JPEG. Sample their displayed texture
      * for the compass gesture at a bounded rate with at most one recognition outstanding. */
     private fun sampleVendorPortraitGesture(view: PreviewView, generation: Long) {
-        if (onPointingGesture == null || latestState.recording) return
+        if (onPointingGesture == null || latestState.recording || !CameraCatalog.pointingGestureArmed(latestState)) return
         val texture = view.getChildAt(0) as? android.view.TextureView ?: return
         val now = SystemClock.uptimeMillis()
         if (!texture.isAvailable || texture.width <= 0 || texture.height <= 0 ||
@@ -10190,7 +11646,20 @@ class CameraRuntimeController(
     private fun requestsSamsungBlur(state: CameraState): Boolean =
         state.activeMode == com.mobiledivecontrol.core.CameraModeId.Portrait &&
             Build.MANUFACTURER.equals("samsung", ignoreCase = true) &&
-            portraitPhotoLook(state).let { it.name == "Blur" && it.level > 0 }
+            portraitPhotoLook(state).let { it.name == "Blur" && it.level > 0 } &&
+            samsungBokehHonoursEv(state)
+
+    /**
+     * An EV the BOKEH session would drop keeps Portrait on the app's own blur, which applies the
+     * full vendor EV range as legacy did. Until a lens's extension has been resolved, only 0 EV
+     * (Auto included) is known to be honoured. Crossing that boundary changes captureGraphKey,
+     * so the graph swaps behind the existing transition cover.
+     */
+    private fun samsungBokehHonoursEv(state: CameraState): Boolean {
+        val ev = currentValue(state, ".exposure")?.toFloatOrNull() ?: 0f
+        if (ev == 0f) return true
+        return resolvedBokehByLens[selectedLensValue(state)]?.honoursEv(ev) == true
+    }
 
     private fun updatePortraitEffect(state: CameraState, shader: PortraitFrameShader) {
         shader.effect = when (currentValue(state, ".background_effect")) {
@@ -10244,7 +11713,9 @@ class CameraRuntimeController(
             ?: "ready-still:${readyStillOutput(cameraState).name}:codec=${currentValue(cameraState, ".video_format")}" +
                 ":portrait=${cameraState.activeMode == com.mobiledivecontrol.core.CameraModeId.PortraitVideo}" +
                 ":portraitPhoto=${cameraState.activeMode == com.mobiledivecontrol.core.CameraModeId.Portrait}" +
-                if (requestsSamsungBlur(cameraState)) ":samsungBokeh=${selectedLensValue(cameraState)}" else ""
+                (if (requestsSamsungBlur(cameraState)) ":samsungBokeh=${selectedLensValue(cameraState)}" else "") +
+                // The CameraX Recorder is immutable: an explicit Video bitrate selects its own graph.
+                (cameraXVideoBitrateBps(cameraState)?.let { ":bitrate=$it" } ?: "")
 
     private fun readyStillOutput(cameraState: CameraState): StillCaptureOutput =
         if (cameraState.activeMode.captureType == CameraCaptureType.Photo) {
@@ -10494,7 +11965,8 @@ class CameraRuntimeController(
         // actuator. Measured — asking 17.3 dpt parks the lens at DAC 4088 ≈ 5.8 cm, which is
         // the stock camera's own bottom stop. We had never seen it because we coerced our own
         // request to the declared value before sending it; the clamp was ours, not the HAL's.
-        val diopters = lensCalibration(capability).travel?.diopters(normalizedFocus)
+        // A pull leaving AF beyond calibrated infinity carries its decaying residual here too.
+        val diopters = lensCalibration(capability).travel?.diopters(normalizedFocus, focusSlewResidualFor(normalizedFocus))
         // Samsung writes no Qualcomm focus-value key; neither do we.
         val vendorFocusValue: Float? = null
         if (diopters == null && vendorLensPosition == null) {
@@ -10725,6 +12197,7 @@ class CameraRuntimeController(
     }
 
     private fun nativeZoomRatio(cameraState: CameraState, boundCamera: Camera): Float {
+        nativeZoomOverride?.let { return it }
         val lens = selectedLensValue(cameraState)
         val requestedZoom = slowMotionZoom.resolve(lens, requestedZoomRatio(lens).toFloat()).toDouble()
         val zoomState = boundCamera.cameraInfo.zoomState.value
@@ -10853,11 +12326,15 @@ class CameraRuntimeController(
      * 10 cm and then come back — the judder. The actuator position never lies.
      */
     private fun dialValueForCurrentLens(capability: LensFocusCapabilityProfile): Double? {
+        val diopters = actuatorDiopters(capability) ?: return null
+        return lensCalibration(capability).travel?.dial(diopters)
+    }
+
+    /** The same actuator reading in diopters, before the dial clamps it to the calibrated curve. */
+    private fun actuatorDiopters(capability: LensFocusCapabilityProfile): Double? {
         val pos = lastObservedVendorLensPos ?: return null
-        val calibration = lensCalibration(capability)
-        val (slope, intercept) = calibration.fit ?: return null
-        val diopters = (pos - intercept) / slope
-        return calibration.travel?.dial(diopters)
+        val (slope, intercept) = lensCalibration(capability).fit ?: return null
+        return (pos - intercept) / slope
     }
 
     private data class LensCalibration(
@@ -11234,12 +12711,15 @@ class CameraRuntimeController(
         val sizes = native
             .filter { kotlin.math.abs(it.width.toDouble() / it.height - 4.0 / 3.0) < 0.02 }
         val largest = sizes.firstOrNull() ?: return emptyMap()
+        fun megapixels(size: Size) = "${(size.width.toDouble() * size.height / 1_000_000).roundToInt()}MP"
         val candidates = sizes.filter { it.width.toLong() * it.height >= 10_000_000L }.ifEmpty { listOf(largest) }
-        return candidates.groupBy { "${(it.width.toDouble() * it.height / 1_000_000).roundToInt()}MP" }
+        val classes = candidates.groupBy(::megapixels)
             .mapValues { (label, values) ->
                 if (preferSamsungJpeg && label == "12MP") values.firstOrNull { it.width == 4000 && it.height == 3000 } ?: values.first()
                 else values.first()
-            }.filterKeys(phoneResolutionProfile::allowsPhoto).toList().sortedBy { it.second.width }.toMap()
+            }
+        return photoClassesWithinProfile(classes, megapixels(largest) to largest, phoneResolutionProfile::allowsPhoto)
+            .toList().sortedBy { it.second.width }.toMap()
     }
 
     private fun resolutionFor(value: String?, output: StillCaptureOutput): Size? {

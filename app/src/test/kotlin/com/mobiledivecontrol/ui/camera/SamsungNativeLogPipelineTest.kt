@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 
@@ -21,6 +22,13 @@ class SamsungNativeLogPipelineTest {
     // Includes emulation prevention bytes and the actual Main10 profile/bit-depth fields.
     private val nativeSps = "00000001420101222000000300b0000003000003007ba003c0801107cad96bb9324ba9a848704817685094"
         .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    @Test fun keepsHundredMegabitsExceptUhdSixty() {
+        assertEquals(100_000_000, SamsungNativeLogPipeline.bitrate(1920, 1080, 30))
+        assertEquals(100_000_000, SamsungNativeLogPipeline.bitrate(3840, 2160, 30))
+        assertEquals(100_000_000, SamsungNativeLogPipeline.bitrate(1920, 1080, 60))
+        assertEquals(120_000_000, SamsungNativeLogPipeline.bitrate(3840, 2160, 60))
+    }
 
     @Test fun acceptsObservedMain10Header() {
         SamsungNativeLogPipeline.requireMain10Sequence(nativeSps)

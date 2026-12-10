@@ -5,7 +5,6 @@ import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -107,8 +106,6 @@ class MainActivity : ComponentActivity() {
     private var microphonePermissionGranted by mutableStateOf(false)
     private var blePermissionsGranted by mutableStateOf(false)
     private var notificationPermissionGranted by mutableStateOf(false)
-    private var locationPermissionGranted by mutableStateOf(false)
-    private var locationServicesEnabled by mutableStateOf(false)
     private var popupControlEnabled by mutableStateOf(false)
     private var missingRuntimePermissionLabels by mutableStateOf<List<String>>(emptyList())
     private var housingServiceStarted = false
@@ -118,11 +115,6 @@ class MainActivity : ComponentActivity() {
     private var startupPermissionSequenceActive by mutableStateOf(true)
     private val startupPermissionsAttempted = mutableSetOf<String>()
     private val runtimePermissionsRequested = mutableSetOf<String>()
-    private var skyGuideLocationWanted = false
-    private var skyGuidePermissionRequestInFlight = false
-    private var skyGuidePermissionRequestAttempted = false
-    private var skyGuidePermissionRetryCount = 0
-    private var locationSettingsShownForSelection = false
     /** Prevents a denied system enable dialog from reopening in a loop during one off-state. */
     private var bluetoothEnableRequestedWhileOff = false
     /** One explicit ADB stress launch may start exactly one runner for this Activity instance. */
@@ -174,23 +166,6 @@ class MainActivity : ComponentActivity() {
         finishOnDemandPermissionRequest()
     }
 
-    private val skyGuideLocationLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) {
-        skyGuidePermissionRequestInFlight = false
-        refreshPermissionState()
-        if (!locationPermissionGranted && skyGuideLocationWanted &&
-            skyGuidePermissionRetryCount < SKY_GUIDE_PERMISSION_RETRY_LIMIT
-        ) {
-            // A rejected first prompt is not a dead end inside a sealed housing. Present it once
-            // more after the system transition has settled so the diver can change the choice.
-            skyGuidePermissionRetryCount++
-            window.decorView.postDelayed(
-                { requestSkyGuideLocationPrerequisites(forcePermissionDialog = true) },
-                SKY_GUIDE_PERMISSION_RETRY_DELAY_MS,
-            )
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(R.style.Theme_DiveControl)
@@ -212,7 +187,6 @@ class MainActivity : ComponentActivity() {
                     splashScreen.setSplashScreenTheme(if (sleeping) R.style.Theme_DiveControl_Standby else android.content.res.Resources.ID_NULL)
                     lastStandby = sleeping
                 }
-                if (sleeping) onSkyGuideSelectionChanged(false)
                 // The black standby surface stays in the foreground. A screen timeout here
                 // would leave the diver behind the keyguard on housing reconnect.
                 window.attributes = window.attributes.apply {
@@ -221,7 +195,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+        if (BuildConfig.ENGINEERING &&
             intent.getBooleanExtra(EXTRA_PREVIEW_WELCOME, false)
         ) {
             intent.removeExtra(EXTRA_PREVIEW_WELCOME)
@@ -277,15 +251,12 @@ class MainActivity : ComponentActivity() {
             val runtimePermissionRequest by viewModel.runtimePermissionRequest.collectAsState()
             val permissionDialogControlReady by
                 PermissionDialogHousingBridge.serviceConnected.collectAsState()
-            val skyGuideSelected = state.camera.activeMode ==
-                com.mobiledivecontrol.core.CameraModeId.ExpertRaw &&
-                state.camera.settingValues["expert.sky_guide"] == "On"
 
             val cameraStressRequested =
-                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                BuildConfig.ENGINEERING &&
                 intent.getBooleanExtra(CameraStressTestRunner.EXTRA_ENABLED, false)
             androidx.compose.runtime.LaunchedEffect(cameraPermissionGranted) {
-                if (cameraPermissionGranted && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                if (cameraPermissionGranted && BuildConfig.ENGINEERING &&
                     intent.getBooleanExtra("divecontrol.safety_stop_motion", false)) {
                     intent.removeExtra("divecontrol.safety_stop_motion")
                     viewModel.dismissIntro()
@@ -314,10 +285,6 @@ class MainActivity : ComponentActivity() {
                         config = CameraStressTestRunner.Config.from(intent),
                     ).run()
                 }
-            }
-
-            androidx.compose.runtime.LaunchedEffect(skyGuideSelected) {
-                onSkyGuideSelectionChanged(skyGuideSelected)
             }
 
             androidx.compose.runtime.LaunchedEffect(runtimePermissionRequest?.id) {
@@ -462,11 +429,10 @@ class MainActivity : ComponentActivity() {
                             bluetoothEnabled = bluetoothEnabled,
                             compassReadings = viewModel.compassReading,
                             onCompassMonitoring = viewModel::setCompassMonitoring,
+                            onDeveloperWarningShown = viewModel::setDeveloperWarningShown,
                             targetHeading = targetHeading,
                             state = state,
                             cameraPermissionGranted = cameraPermissionGranted,
-                            locationPrerequisitesReady = locationPermissionGranted &&
-                                locationServicesEnabled,
                             lifecycleOwner = this@MainActivity,
                             useMetric = useMetric,
                             effects = effects,
@@ -513,6 +479,15 @@ class MainActivity : ComponentActivity() {
 
                         // Debug simulation panel (tap 🐛 on the right edge)
                         DebugSimulationPanel(viewModel = viewModel)
+                        com.mobiledivecontrol.DiveLog.enabled = com.mobiledivecontrol.core.CameraCatalog.loggingEnabled(state.camera)
+                        val screenBrightness = com.mobiledivecontrol.core.CameraCatalog.screenBrightnessFraction(state.camera)
+                        androidx.compose.runtime.LaunchedEffect(screenBrightness) {
+                            // The diver's own level for this app's window; null hands it back to the phone.
+                            window.attributes = window.attributes.also {
+                                it.screenBrightness = screenBrightness
+                                    ?: android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                            }
+                        }
                         if (!state.camera.recording && !state.camera.recordingPaused &&
                             cameraPermissionGranted && state.camera.idleScreenDimEnabled &&
                             (state.mode == AppMode.CameraLive || state.mode == AppMode.CameraAdjust)
@@ -554,9 +529,6 @@ class MainActivity : ComponentActivity() {
         // Post past the resume traversal. Launching from onCreate could mark Nearby Devices as
         // attempted before Android had a resumed window on which to display its permission dialog.
         window.decorView.post { checkAndRequestPermissions() }
-        if (skyGuideLocationWanted && locationPermissionGranted) {
-            requestSkyGuideLocationPrerequisites()
-        }
         // The radio can be toggled from quick settings while we are backgrounded, and a stale
         // "Bluetooth is off" banner is exactly as misleading as the housing fault it replaced.
         bluetoothStateRefresh?.invoke()
@@ -601,7 +573,7 @@ class MainActivity : ComponentActivity() {
             popupControlRequired = false,
             popupControlSatisfied = true,
         )
-        Log.d(
+        DiveLog.d(
             STARTUP_PERMISSION_LOG_TAG,
             "gate=${step.gate} request=${step.permissions.joinToString()} " +
                 "housingReady=$housingInputReady popupEnabled=$popupControlEnabled " +
@@ -610,7 +582,7 @@ class MainActivity : ComponentActivity() {
         startupPermissionSequenceActive = step.gate != StartupPermissionGate.Complete
         val resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         val focused = window.decorView.hasWindowFocus()
-        val featureDialogActive = activeOnDemandPermissionRequest != null || skyGuidePermissionRequestInFlight
+        val featureDialogActive = activeOnDemandPermissionRequest != null
         diveViewModel.updateSealInstructionWindow(
             !welcomeHoldsSystemPrompts() && pending.isEmpty() && !startupPermissionSequenceActive &&
                 !runtimePermissionRequestInFlight && !featureDialogActive && resumed && focused,
@@ -632,7 +604,6 @@ class MainActivity : ComponentActivity() {
             permissionsLauncher.launch(step.permissions.toTypedArray())
         } else if (step.gate == StartupPermissionGate.Complete) {
             if (queuedOnDemandPermissionRequest != null) launchQueuedOnDemandPermissionRequest()
-            else if (skyGuideLocationWanted && locationPermissionGranted) requestSkyGuideLocationPrerequisites()
         }
     }
 
@@ -644,19 +615,6 @@ class MainActivity : ComponentActivity() {
         blePermissionsGranted = BlePermissions.allGranted(this)
         notificationPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-        locationPermissionGranted = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
-            hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
-        val locationManager = getSystemService(LocationManager::class.java)
-        locationServicesEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            locationManager?.isLocationEnabled == true
-        } else {
-            locationManager?.let { manager ->
-                runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }
-                    .getOrDefault(false) ||
-                    runCatching { manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }
-                        .getOrDefault(false)
-            } == true
-        }
         popupControlEnabled = PermissionDialogHousingBridge.isEnabled(this)
         missingRuntimePermissionLabels = startupPermissionLabels()
     }
@@ -688,7 +646,7 @@ class MainActivity : ComponentActivity() {
     ) {
         val pending = PendingOnDemandPermissionRequest(request, resolve)
         if (welcomeHoldsSystemPrompts() || runtimePermissionRequestInFlight ||
-            activeOnDemandPermissionRequest != null || skyGuidePermissionRequestInFlight
+            activeOnDemandPermissionRequest != null
         ) {
             queuedOnDemandPermissionRequest = pending
             return
@@ -711,7 +669,7 @@ class MainActivity : ComponentActivity() {
         )
         if (!canOperateSystemSurface) {
             queuedOnDemandPermissionRequest = pending
-            Log.d(
+            DiveLog.d(
                 STARTUP_PERMISSION_LOG_TAG,
                 "queued on-demand request=${request.needs} housingReady=$housingInputReady " +
                     "popupEnabled=$popupControlEnabled popupConnected=$popupControlReady " +
@@ -736,7 +694,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchQueuedOnDemandPermissionRequest() {
-        if (runtimePermissionRequestInFlight || activeOnDemandPermissionRequest != null || skyGuidePermissionRequestInFlight) return
+        if (runtimePermissionRequestInFlight || activeOnDemandPermissionRequest != null) return
         val queued = queuedOnDemandPermissionRequest ?: return
         queuedOnDemandPermissionRequest = null
         window.decorView.post {
@@ -755,85 +713,6 @@ class MainActivity : ComponentActivity() {
         }
     }.distinct()
 
-    /**
-     * Startup requests location before housing setup; this handles a later revocation or a
-     * disabled phone Location switch when Sky Guide is selected.
-     * Android permits a second ordinary request after a rejection; once the OS marks the grant as
-     * permanently denied, only the app-permission settings page can legally restore it.
-     */
-    private fun onSkyGuideSelectionChanged(selected: Boolean) {
-        skyGuideLocationWanted = selected
-        locationSettingsShownForSelection = false
-        if (!selected) {
-            skyGuidePermissionRetryCount = 0
-            return
-        }
-        skyGuidePermissionRetryCount = 0
-        requestSkyGuideLocationPrerequisites()
-    }
-
-    private fun requestSkyGuideLocationPrerequisites(forcePermissionDialog: Boolean = false) {
-        refreshPermissionState()
-        if (!skyGuideLocationWanted) return
-        if (welcomeHoldsSystemPrompts() || startupPermissionSequenceActive || runtimePermissionRequestInFlight ||
-            activeOnDemandPermissionRequest != null || skyGuidePermissionRequestInFlight ||
-            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !window.decorView.hasWindowFocus()
-        ) return
-        if (locationPermissionGranted) {
-            val locationManager = getSystemService(LocationManager::class.java)
-            val locationEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                locationManager?.isLocationEnabled == true
-            } else {
-                locationManager?.let { manager ->
-                    runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }
-                        .getOrDefault(false) ||
-                        runCatching { manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }
-                            .getOrDefault(false)
-                } == true
-            }
-            if (!locationEnabled) {
-                // A runtime grant cannot switch the phone's master Location control. Open the
-                // real Android/Samsung control instead of drawing a fake "Location Required" HUD.
-                if (!locationSettingsShownForSelection) {
-                    locationSettingsShownForSelection = true
-                    runCatching {
-                        PermissionDialogHousingBridge.armPermissionSettingsFlow()
-                        startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                    }.onFailure { error ->
-                        locationSettingsShownForSelection = false
-                        Log.e("DiveLocation", "Could not open phone location settings", error)
-                    }
-                }
-            } else {
-                locationSettingsShownForSelection = false
-            }
-            return
-        }
-        if (skyGuidePermissionRequestInFlight) return
-
-        val permanentlyDenied = !forcePermissionDialog && skyGuidePermissionRequestAttempted &&
-            !canShowLocationPermissionDialogAgain()
-        if (permanentlyDenied) {
-            PermissionDialogHousingBridge.armPermissionSettingsFlow()
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.parse("package:$packageName")
-            })
-            return
-        }
-
-        skyGuidePermissionRequestAttempted = true
-        skyGuidePermissionRequestInFlight = true
-        skyGuideLocationLauncher.launch(
-            arrayOf(
-                Manifest.permission.ACCESS_COARSE_LOCATION,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-            ),
-        )
-    }
-
-    private fun canShowLocationPermissionDialogAgain(): Boolean =
-        shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION) ||
-            shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)
 
     /**
      * Starts the link service once, and only after BLE permission is granted.
@@ -872,8 +751,6 @@ class MainActivity : ComponentActivity() {
         const val STANDBY_BRIGHTNESS = 0.01f
         const val STARTUP_PERMISSION_DIALOG_SETTLE_MS = 350L
         const val STARTUP_PERMISSION_LOG_TAG = "StartupPermissions"
-        const val SKY_GUIDE_PERMISSION_RETRY_LIMIT = 1
-        const val SKY_GUIDE_PERMISSION_RETRY_DELAY_MS = 900L
         /** Debug builds only: `adb shell am start -n com.mobiledivecontrol/.MainActivity --ez divecontrol.preview_welcome true` */
         const val EXTRA_PREVIEW_WELCOME = "divecontrol.preview_welcome"
     }

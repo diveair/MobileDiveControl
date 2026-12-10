@@ -36,6 +36,26 @@ class PhoneCameraResolutionsTest {
         assertEquals(listOf("FHD"), CameraCatalog.settingsFor(hyper).single { it.id == "hyperlapse.resolution" }.options)
     }
 
+    /** MP-02: before the first probe, or with no probed photo size, the shutter still reaches the camera. */
+    @Test fun theHousingShutterIsNeverASilentNoOpWhenNoPhotoSizeIsListed() {
+        val permitted = PermissionsState(camera = true)
+        val pending = CameraCapabilities(enforceResolutionList = true)
+        val probedWithoutStills = pending.copy(availableVideoResolutions = listOf("FHD"))
+        for (capabilities in listOf(pending, probedWithoutStills)) {
+            for (mode in listOf(CameraModeId.Photo, CameraModeId.Portrait, CameraModeId.Pro, CameraModeId.ExpertRaw,
+                CameraModeId.Night, CameraModeId.Food)) {
+                val camera = CameraCatalog.launchCameraState(mode).copy(capabilities = capabilities)
+                val reduction = ControlReducer().reduce(AppState(camera = camera, permissions = permitted), CameraCommand.CapturePhoto)
+                assertEquals(listOf<PlatformEffect>(PlatformEffect.ExecuteCamera(CameraCommand.CapturePhoto)), reduction.effects, mode.name)
+                assertEquals(camera.captureCounter + 1, reduction.state.camera.captureCounter, mode.name)
+            }
+        }
+        val denied = ControlReducer().reduce(AppState(camera = CameraCatalog.launchCameraState(CameraModeId.Photo)
+            .copy(capabilities = pending)), CameraCommand.CapturePhoto)
+        assertTrue(denied.effects.none { it is PlatformEffect.ExecuteCamera })
+        assertEquals("Camera Permission: Disabled", denied.state.lastWarning)
+    }
+
     @Test fun aSavedEightKSelectionFallsBackToACurrentlyRecordableSize() {
         val rates = mapOf("FHD" to listOf(30, 120), "UHD 4K" to listOf(30, 60, 120))
         val capabilities = CameraCapabilities(

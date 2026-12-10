@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -279,6 +280,8 @@ void main() {
     // ── Output ────────────────────────────────────────────────────────
     private data class EffectOutput(val output: SurfaceOutput, val egl: EGLSurface, val generation: Long)
     private val effectOutputs = mutableListOf<EffectOutput>()
+    // Portrait outputs whose EGL connect is waiting for the previous producer (connectEffectOutput).
+    private val connectingEffectOutputs = mutableListOf<SurfaceOutput>()
     private var outEgl: EGLSurface = EGL14.EGL_NO_SURFACE
     private var outSO: SurfaceOutput? = null
     private var fixedRateDisplay: Surface? = null
@@ -319,7 +322,7 @@ void main() {
         // The single number that sizes every other GPU decision here: StreamSharing may hand
         // this node a surface scaled for the UHD video child rather than for preview, which is
         // 4x the per-frame bandwidth on a pass that runs whether Assist is on or off.
-        Log.i(
+        DiveLog.i(
             TAG,
             "peaking input surface ${sz.width}x${sz.height} " +
                 "surfaceGeneration=$surfaceGeneration cameraGeneration=$cameraBindingGeneration",
@@ -384,7 +387,7 @@ void main() {
         val pulse = object : Choreographer.VsyncCallback {
             override fun onVsync(data: Choreographer.FrameData) {
                 queued = false
-                if (released || generation != activeBindingGeneration || inST !== input) return
+                if (!reduceViewfinderLoad || released || generation != activeBindingGeneration || inST !== input) return
                 // Pick the earliest timeline that still has a submission deadline. The
                 // preferred timeline can queue a finished viewfinder an extra refresh ahead.
                 val now = System.nanoTime()
@@ -402,7 +405,11 @@ void main() {
             }
         }
         input.setOnFrameAvailableListener({
-            if (!queued) {
+            // The camera already paces the full-rate preview. Waiting for another display
+            // callback lets the next buffer replace this one before updateTexImage().
+            if (!reduceViewfinderLoad) {
+                draw(generation, cameraGeneration, input)
+            } else if (!queued) {
                 queued = true
                 clock.postVsyncCallback(pulse)
             }
@@ -415,7 +422,24 @@ void main() {
             try {
                 surface.setFrameRate(if (reduceViewfinderLoad) 30f else 60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             } catch (error: RuntimeException) {
-                Log.d(TAG, "Display surface retired before frame-rate hint", error)
+                DiveLog.d(TAG, "Display surface retired before frame-rate hint", error)
+            }
+        }
+    }
+
+    /**
+     * GL thread. Withdraws this processor's display-rate vote. PreviewView reuses a same-size SurfaceView
+     * across graphs, so a vote left on it would pace graphs that never asked for one. A rate of 0
+     * withdraws it, as the controller's setDisplayFrameRate(holder.surface, 0f) does.
+     */
+    private fun clearFixedRateDisplay() {
+        val surface = fixedRateDisplay ?: return
+        fixedRateDisplay = null
+        if (Build.VERSION.SDK_INT >= 30 && surface.isValid) {
+            try {
+                surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (error: RuntimeException) {
+                DiveLog.d(TAG, "Display surface retired before frame-rate clear", error)
             }
         }
     }
@@ -447,6 +471,7 @@ void main() {
                     effectOutputs.removeAll(stale.toSet())
                     val surface = output.getSurface(cbExecutor) {
                         glH.post {
+                            connectingEffectOutputs.remove(output)
                             val entry = effectOutputs.firstOrNull { it.output === output }
                             if (entry != null) {
                                 makeTemporarySurfaceCurrent()
@@ -456,10 +481,7 @@ void main() {
                             output.close()
                         }
                     }
-                    val egl = EGL14.eglCreateWindowSurface(dpy, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
-                    check(egl != EGL14.EGL_NO_SURFACE) { "Could not connect portrait output" }
-                    if (frameShader is PortraitPhotoPreview) frameShader.onOutput(output)
-                    effectOutputs += EffectOutput(output, egl, generation)
+                    connectEffectOutput(output, surface, generation, onPresented, attempt = 0)
                     return@post
                 }
                 if (outEgl != EGL14.EGL_NO_SURFACE) {
@@ -475,31 +497,126 @@ void main() {
                 lastDisplaySlotNs = 0L
                 outW = output.size.width
                 outH = output.size.height
-                Log.i(TAG, "peaking output surface ${outW}x${outH} generation=$generation")
+                DiveLog.i(TAG, "peaking output surface ${outW}x${outH} generation=$generation")
                 val surf = output.getSurface(cbExecutor) { }
-                outEgl = EGL14.eglCreateWindowSurface(dpy, cfg, surf,
-                    intArrayOf(EGL14.EGL_NONE), 0)
-                if (outEgl == EGL14.EGL_NO_SURFACE) {
-                    val error = EGL14.eglGetError()
-                    Log.e(
-                        TAG,
-                        "Could not connect EGL to preview output generation=$generation " +
-                            "error=0x${Integer.toHexString(error)}",
-                    )
-                    output.close()
-                    outSO = null
-                    fixedRateDisplay = null
-                    outGeneration = 0L
-                } else {
-                    fixedRateDisplay = surf.takeIf { fixed60Display }
-                    updateDisplayRate()
-                }
+                connectPreviewOutput(output, surf, generation, fixed60Display, attempt = 0)
             } catch (e: Exception) {
                 Log.e(TAG, "onOutputSurface failed", e)
                 output.close()
             }
         }
         if (!posted) output.close()
+    }
+
+    /**
+     * GL thread. PreviewView reuses a same-size SurfaceView across graphs, and CameraX hands it to this
+     * processor without waiting for the previous direct graph's camera stream to let go. A buffer queue
+     * takes one producer, so eglCreateWindowSurface fails (EGL_BAD_ALLOC) until the camera deletes that
+     * stream. Retry briefly instead of freezing until the watchdog rebuilds the camera; draw() skips the
+     * output and the held transition frame stays up meanwhile. suspendForDirectPreview, release() and a
+     * newer output close or replace [outSO], which ends the loop.
+     */
+    private fun connectPreviewOutput(
+        output: SurfaceOutput,
+        surf: Surface,
+        generation: Long,
+        fixed60Display: Boolean,
+        attempt: Int,
+    ) {
+        if (released || generation != activeBindingGeneration || outSO !== output ||
+            outEgl != EGL14.EGL_NO_SURFACE) return
+        val egl = EGL14.eglCreateWindowSurface(dpy, cfg, surf, intArrayOf(EGL14.EGL_NONE), 0)
+        if (egl == EGL14.EGL_NO_SURFACE) {
+            val error = EGL14.eglGetError()
+            if (eglConnectRetryable(error, attempt)) {
+                if (attempt == 0) {
+                    Log.w(
+                        TAG,
+                        "Preview output still connected to the previous producer generation=$generation " +
+                            "error=0x${Integer.toHexString(error)}; retrying",
+                    )
+                }
+                postConnectRetry(output) { connectPreviewOutput(output, surf, generation, fixed60Display, attempt + 1) }
+                return
+            }
+            Log.e(
+                TAG,
+                "Could not connect EGL to preview output generation=$generation " +
+                    "error=0x${Integer.toHexString(error)} attempts=${attempt + 1}",
+            )
+            output.close()
+            outSO = null
+            clearFixedRateDisplay()
+            outGeneration = 0L
+            return
+        }
+        outEgl = egl
+        if (attempt > 0) DiveLog.i(TAG, "preview output connected after $attempt retries generation=$generation")
+        // The same reused Surface going to another fixed binding keeps its vote: updateDisplayRate
+        // re-applies it below, so it never flaps through 0.
+        if (!fixed60Display || fixedRateDisplay !== surf) clearFixedRateDisplay()
+        fixedRateDisplay = surf.takeIf { fixed60Display }
+        updateDisplayRate()
+    }
+
+    /**
+     * GL thread. [connectPreviewOutput] for a portrait output. Between attempts the output waits in
+     * [connectingEffectOutputs], not [effectOutputs], so draws skip it while the close listener,
+     * suspendForDirectPreview and release() can still close it. release() quits the looper, which drops
+     * a pending retry, so the list is what closes it there.
+     */
+    private fun connectEffectOutput(
+        output: SurfaceOutput,
+        surface: Surface,
+        generation: Long,
+        onPresented: (() -> Unit)?,
+        attempt: Int,
+    ) {
+        // A retry that is no longer listed was closed while it waited.
+        if (attempt > 0 && !connectingEffectOutputs.remove(output)) return
+        if (released || generation != activeBindingGeneration) {
+            output.close()
+            return
+        }
+        val egl = EGL14.eglCreateWindowSurface(dpy, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
+        if (egl == EGL14.EGL_NO_SURFACE) {
+            val error = EGL14.eglGetError()
+            if (eglConnectRetryable(error, attempt)) {
+                if (attempt == 0) {
+                    Log.w(
+                        TAG,
+                        "Portrait output still connected to the previous producer generation=$generation " +
+                            "error=0x${Integer.toHexString(error)}; retrying",
+                    )
+                }
+                connectingEffectOutputs += output
+                postConnectRetry(output) { connectEffectOutput(output, surface, generation, onPresented, attempt + 1) }
+                return
+            }
+            Log.e(
+                TAG,
+                "Could not connect portrait output generation=$generation " +
+                    "error=0x${Integer.toHexString(error)} attempts=${attempt + 1}",
+            )
+            output.close()
+            return
+        }
+        if (attempt > 0) DiveLog.i(TAG, "portrait output connected after $attempt retries generation=$generation")
+        if (frameShader is PortraitPhotoPreview) frameShader.onOutput(output)
+        effectOutputs += EffectOutput(output, egl, generation)
+        if (output.targets and androidx.camera.core.CameraEffect.PREVIEW != 0) firstOutputFrame = onPresented
+    }
+
+    /** GL thread. A later attempt runs outside onOutputSurface's try block, so it fails the same way here. */
+    private fun postConnectRetry(output: SurfaceOutput, retry: () -> Unit) {
+        glH.postDelayed({
+            try {
+                retry()
+            } catch (e: Exception) {
+                Log.e(TAG, "onOutputSurface failed", e)
+                output.close()
+            }
+        }, EGL_CONNECT_RETRY_DELAY_MS)
     }
 
     // ── Draw ──────────────────────────────────────────────────────────
@@ -628,11 +745,20 @@ void main() {
                 GLES20.glEnableVertexAttribArray(lTex)
                 frameShader?.bind(inW, inH, timestamp)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-                android.opengl.EGLExt.eglPresentationTimeANDROID(dpy, entry.egl, timestamp)
+                // The encoder needs the camera PTS. The dedicated display surface keeps EGL's automatic
+                // queue time: SurfaceFlinger reads a desired present time on CLOCK_MONOTONIC, while the
+                // camera stamps CLOCK_BOOTTIME, which runs ahead by any deep-sleep time.
+                if (output.targets != androidx.camera.core.CameraEffect.PREVIEW) {
+                    android.opengl.EGLExt.eglPresentationTimeANDROID(dpy, entry.egl, timestamp)
+                }
                 if (!EGL14.eglSwapBuffers(dpy, entry.egl)) {
                     currentSurface = EGL14.EGL_NO_SURFACE
                 } else if (preview) {
                     lastPreviewTimestampNs = timestamp
+                    firstOutputFrame?.let { callback ->
+                        firstOutputFrame = null
+                        cbExecutor.execute { if (!released && generation == activeBindingGeneration) callback() }
+                    }
                     lastDrawSuccessAtMs = SystemClock.elapsedRealtime()
                     CameraPipelineTelemetry.recordDisplayedFrame(cameraGeneration, lastDrawSuccessAtMs, timestamp)
                 }
@@ -646,6 +772,9 @@ void main() {
     private fun releaseEffectOutputs() {
         effectOutputs.forEach { EGL14.eglDestroySurface(dpy, it.egl); it.output.close() }
         effectOutputs.clear()
+        // Never connected, so there is no EGL surface to destroy. Their pending retry finds them gone.
+        connectingEffectOutputs.forEach { it.close() }
+        connectingEffectOutputs.clear()
     }
 
     private fun eglInit() {
@@ -790,7 +919,9 @@ void main() {
                     }
                     outSO?.close()
                     outSO = null
-                    fixedRateDisplay = null
+                    // Inside the latch: bindCamera waits here before a direct UHD60 graph votes on
+                    // the same reused SurfaceView, so this clear cannot overwrite that vote.
+                    clearFixedRateDisplay()
                     outGeneration = 0L
                 } finally {
                     parked.countDown()
@@ -819,7 +950,7 @@ void main() {
             if (prog != 0) { GLES20.glDeleteProgram(prog); prog = 0 }
             if (outEgl != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, outEgl)
             outEgl = EGL14.EGL_NO_SURFACE
-            fixedRateDisplay = null
+            clearFixedRateDisplay()
             outSO?.close(); outSO = null; outGeneration = 0L
             if (tmpSurf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, tmpSurf)
             EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -850,3 +981,14 @@ void main() {
         ByteBuffer.allocateDirect(a.size * 4).order(ByteOrder.nativeOrder())
             .asFloatBuffer().apply { put(a); position(0) }
 }
+
+// eglCreateWindowSurface fails with EGL_BAD_ALLOC while native_window_api_connect finds the buffer queue
+// still connected to another producer, such as the previous graph's camera stream on a reused
+// SurfaceView. EGL_BAD_NATIVE_WINDOW is retried the same way. An attempt counter, not a clock, bounds
+// the loop: a negative or huge attempt gives up.
+internal const val EGL_CONNECT_RETRY_DELAY_MS = 16L
+internal const val EGL_CONNECT_MAX_RETRIES = 94 // about 1.5 s
+
+internal fun eglConnectRetryable(eglError: Int, attempt: Int): Boolean =
+    (eglError == EGL14.EGL_BAD_ALLOC || eglError == EGL14.EGL_BAD_NATIVE_WINDOW) &&
+        attempt in 0 until EGL_CONNECT_MAX_RETRIES

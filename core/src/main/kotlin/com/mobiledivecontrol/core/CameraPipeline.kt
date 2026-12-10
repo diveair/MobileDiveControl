@@ -5,9 +5,12 @@ enum class CameraPipeline { CameraX, Prepared, NativeLog, HighSpeed, EightK, Reg
 
 data class PipelineCaps(
     val manualExposure: Boolean = true,
+    /** Manual white balance, colour filters and manual focus. */
     val manualWhiteBalance: Boolean = true,
     val cropAspect: Boolean = true,
     val hdr: Boolean = true,
+    /** Focus peaking is drawn by a viewfinder stage that a session of 100 fps or more does not have. */
+    val focusPeaking: Boolean = true,
 )
 
 fun selectPipeline(mode: CameraModeId, resolution: String?, fps: Int?, log: Boolean,
@@ -21,9 +24,18 @@ fun selectPipeline(mode: CameraModeId, resolution: String?, fps: Int?, log: Bool
     else -> CameraPipeline.CameraX
 }
 
-fun pipelineCaps(pipeline: CameraPipeline, fps: Int?): PipelineCaps = PipelineCaps(
-    manualExposure = pipeline != CameraPipeline.HighSpeed || (fps ?: 0) < 100,
-    manualWhiteBalance = pipeline != CameraPipeline.HighSpeed || (fps ?: 0) < 100,
-    cropAspect = pipeline == CameraPipeline.CameraX,
-    hdr = pipeline == CameraPipeline.CameraX,
-)
+/** [highSpeedManual]: the phone's camera honours manual exposure, focus and white balance at 100 fps and up. */
+fun pipelineCaps(pipeline: CameraPipeline, fps: Int?, highSpeedManual: Boolean = false): PipelineCaps {
+    val highSpeed = isHighSpeedSession(pipeline, fps)
+    return PipelineCaps(
+        manualExposure = !highSpeed || highSpeedManual,
+        manualWhiteBalance = !highSpeed || highSpeedManual,
+        cropAspect = pipeline == CameraPipeline.CameraX,
+        hdr = pipeline == CameraPipeline.CameraX,
+        focusPeaking = !highSpeed,
+    )
+}
+
+/** A session of 100 fps or more. Only the frame-rate control leaves it, so what it cannot carry is withheld there. */
+fun isHighSpeedSession(pipeline: CameraPipeline, fps: Int?): Boolean =
+    pipeline == CameraPipeline.HighSpeed && (fps ?: 0) >= 100

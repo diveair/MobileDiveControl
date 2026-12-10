@@ -49,6 +49,9 @@ object CameraStressPlan {
         ".hdr_log",
         ".video_stabilization",
         ".save_format",
+        // The CameraX Recorder is immutable and prepared recorders reopen for a new encoder.
+        ".video_format",
+        ".video_bitrate",
     )
 
     private val VIDEO_MODE_PREFIXES = setOf(

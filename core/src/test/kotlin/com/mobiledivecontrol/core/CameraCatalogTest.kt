@@ -396,6 +396,7 @@ class CameraCatalogTest {
         assertContains(videoOptions, "video.auto_fps")
         assertContains(videoOptions, "video.aspect_ratio")
         assertContains(videoOptions, "video.filters")
+        assertContains(videoOptions, "video.video_bitrate")
         assertTrue("video.flash" !in videoOptions)
         assertTrue("video.resolution" !in videoOptions)
         assertTrue("video.frame_rate" !in videoOptions)
@@ -561,7 +562,6 @@ class CameraCatalogTest {
             "expert.virtual_aperture",
             "expert.nd_filter",
             "expert.astrophotography",
-            "expert.sky_guide",
             "expert.astro_portrait",
             "expert.multi_exposure",
             "expert.multi_exposure_shutter",
@@ -637,7 +637,12 @@ class CameraCatalogTest {
             ),
             horizontal,
         )
-        assertEquals(listOf("slow_motion.playback_fps", "slow_motion.audio_recording", "slow_motion.focus_mode"), options)
+        // The far-left Options tile exists only for the file's Video bitrate; the other Slow Motion
+        // extras stay off the housing as in every earlier build.
+        assertEquals(BottomBarItem.MoreSettings, CameraCatalog.settingsBarItems(camera).first())
+        assertEquals(listOf("slow_motion.video_bitrate"), options)
+        val pending = camera.copy(capabilities = CameraCapabilities(pendingUhdRates = listOf(120)))
+        assertEquals(options, CameraCatalog.optionsMenuSettings(pending).map { it.id })
     }
 
     @Test
@@ -656,7 +661,7 @@ class CameraCatalogTest {
 
         assertEquals(
             listOf(
-                "portrait_video.flash", "portrait_video.grid", "portrait_video.hdr",
+                "more", "portrait_video.flash", "portrait_video.grid", "portrait_video.hdr",
                 "portrait_video.resolution", "portrait_video.lens", "modes",
                 "portrait_video.exposure", "portrait_video.manual_focus",
                 "portrait_video.background_effect", "portrait_video.effect_strength",
@@ -686,8 +691,12 @@ class CameraCatalogTest {
             ),
             barIds(CameraModeId.Portrait),
         )
+        // Portrait Video's Options tile holds only its file choice.
+        assertEquals(
+            listOf("portrait_video.video_bitrate", CameraCatalog.POINTING_GESTURE_KEY),
+            CameraCatalog.optionsMenuSettings(CameraCatalog.launchCameraState(CameraModeId.PortraitVideo)).map { it.id },
+        )
         listOf(
-            CameraModeId.PortraitVideo,
             CameraModeId.Night,
             CameraModeId.Food,
             CameraModeId.Portrait,
@@ -722,6 +731,7 @@ class CameraCatalogTest {
         }
         assertEquals(
             listOf(
+                "more",
                 "hyperlapse.flash",
                 "hyperlapse.grid",
                 "hyperlapse.day_night",
@@ -738,7 +748,7 @@ class CameraCatalogTest {
             hyperlapseQuickBar.map(::bottomId),
         )
         assertEquals(
-            emptyList(),
+            listOf("hyperlapse.video_bitrate", CameraCatalog.POINTING_GESTURE_KEY),
             CameraCatalog.optionsMenuSettings(
                 CameraCatalog.launchCameraState(CameraModeId.Hyperlapse),
             ).map { it.id },
@@ -863,6 +873,7 @@ class CameraCatalogTest {
                 "pro_video.resolution",
                 "pro_video.frame_rate",
                 "pro_video.playback_fps",
+                "pro_video.video_bitrate",
                 "pro_video.guides",
                 "pro_video.aspect_ratio",
                 "pro_video.metering",
@@ -876,6 +887,7 @@ class CameraCatalogTest {
                 "pro_video.metadata_pressure",
                 "pro_video.metadata_exposure",
                 "pro_video.flash",
+                CameraCatalog.POINTING_GESTURE_KEY,
             ),
             options.map { it.id },
         )
@@ -1497,6 +1509,100 @@ class CameraCatalogTest {
         val fullIso = unclipped.first { it.id == "pro.iso" }.options
         assertTrue(clippedIso.size < fullIso.size, "capability clipping must survive caching")
         assertEquals(lenses, a.first { it.id.endsWith(".lens") }.options)
+    }
+
+    @Test
+    fun `slow motion restores the legacy 30 fps silent output while video keeps match capture`() {
+        assertEquals("30fps", CameraCatalog.SLOW_MOTION_PLAYBACK_DEFAULT)
+        assertEquals(CameraCatalog.SLOW_MOTION_PLAYBACK_DEFAULT, CameraCatalog.defaultSettingValues["slow_motion.playback_fps"])
+        assertEquals("Off", CameraCatalog.defaultSettingValues["slow_motion.audio_recording"])
+        assertEquals(CameraCatalog.MATCH_CAPTURE, CameraCatalog.defaultSettingValues["video.playback_fps"])
+        assertEquals(CameraCatalog.MATCH_CAPTURE, CameraCatalog.defaultSettingValues["pro_video.playback_fps"])
+        assertEquals("On", CameraCatalog.defaultSettingValues["video.audio_recording"])
+        val playback = CameraCatalog.settingsFor(CameraModeId.SlowMotion, GalaxyDeviceVariant.S26Ultra)
+            .first { it.id == "slow_motion.playback_fps" }
+        assertTrue(CameraCatalog.MATCH_CAPTURE in playback.options, "Match capture stays selectable")
+    }
+
+    @Test
+    fun `slow motion output never plays faster than it was captured`() {
+        assertEquals(24.0, CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, "30fps", 24))
+        assertEquals(30.0, CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, "30fps", 30))
+        assertEquals(30.0, CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, "30fps", 240))
+        assertEquals(29.97, CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, "29.97fps", 120))
+        assertEquals(48.0, CameraCatalog.effectivePlaybackFps(CameraModeId.SlowMotion, CameraCatalog.MATCH_CAPTURE, 48))
+        assertEquals(30.0, CameraCatalog.effectivePlaybackFps(CameraModeId.Video, "30fps", 24))
+        assertEquals(60.0, CameraCatalog.effectivePlaybackFps(CameraModeId.ProVideo, "60fps", 30))
+        assertEquals(24.0, CameraCatalog.effectivePlaybackFps(CameraModeId.ProVideo, CameraCatalog.MATCH_CAPTURE, 24))
+    }
+
+    @Test
+    fun `slow motion offers 48 and 100 fps wherever their 60 and 120 fps source is probed`() {
+        assertEquals(60, CameraCatalog.slowMotionSourceFps(48))
+        assertEquals(120, CameraCatalog.slowMotionSourceFps(100))
+        assertEquals(60, CameraCatalog.slowMotionSourceFps(60))
+        assertEquals(240, CameraCatalog.slowMotionSourceFps(240))
+        val caps = CameraCapabilities(
+            availableVideoFrameRates = listOf(24, 30, 60, 120, 240),
+            availableVideoResolutions = listOf("FHD", "UHD 4K"),
+            videoFrameRatesByResolution = mapOf("FHD" to listOf(24, 30, 60, 120, 240), "UHD 4K" to listOf(24, 30, 60)),
+        )
+        fun rates(mode: CameraModeId, prefix: String, size: String, capabilities: CameraCapabilities = caps): List<String> {
+            val camera = CameraCatalog.launchCameraState(mode).let {
+                it.copy(capabilities = capabilities, settingValues = it.settingValues + ("$prefix.resolution" to size))
+            }
+            return CameraCatalog.settingsFor(camera).single { it.id == "$prefix.frame_rate" }.options
+        }
+        assertEquals(listOf("24fps", "30fps", "48fps", "60fps", "100fps", "120fps", "240fps"),
+            rates(CameraModeId.SlowMotion, "slow_motion", "FHD"))
+        assertEquals(listOf("24fps", "30fps", "48fps", "60fps"), rates(CameraModeId.SlowMotion, "slow_motion", "UHD 4K"))
+        // Video's capture menu stays exactly what the recorder probed.
+        assertEquals(listOf("24fps", "30fps", "60fps", "120fps", "240fps"), rates(CameraModeId.Video, "video", "FHD"))
+        // A UHD source recorded only through a qualified direct profile cannot feed frame selection.
+        val profiled = caps.copy(
+            videoFrameRatesByResolution = caps.videoFrameRatesByResolution + ("UHD 4K" to listOf(30, 60, 120)),
+            verifiedDirectUhdRates = setOf(60, 120),
+        )
+        assertEquals(listOf("30fps", "60fps", "120fps"), rates(CameraModeId.SlowMotion, "slow_motion", "UHD 4K", profiled))
+        // A saved 48 or 100 stays selected when the probe arrives instead of silently becoming 60.
+        for (saved in listOf("48fps", "100fps")) {
+            val camera = CameraCatalog.launchCameraState(CameraModeId.SlowMotion).let {
+                it.copy(capabilities = caps, settingValues = it.settingValues +
+                    mapOf("slow_motion.resolution" to "FHD", "slow_motion.frame_rate" to saved))
+            }
+            assertEquals(saved, CameraCatalog.resnapToClippedLadders(camera).settingValues["slow_motion.frame_rate"])
+        }
+    }
+
+    @Test
+    fun `slow motion falls back to its highest offered capture rate`() {
+        val caps = CameraCapabilities(
+            availableVideoFrameRates = listOf(24, 30),
+            availableVideoResolutions = listOf("FHD"),
+            videoFrameRatesByResolution = mapOf("FHD" to listOf(24, 30)),
+        )
+        val camera = CameraCatalog.launchCameraState(CameraModeId.SlowMotion).let {
+            it.copy(capabilities = caps, settingValues = it.settingValues + ("slow_motion.resolution" to "FHD"))
+        }
+        assertEquals("60fps", camera.settingValues["slow_motion.frame_rate"])
+        val fps = CameraCatalog.settingsFor(camera).single { it.id == "slow_motion.frame_rate" }
+        assertEquals("30fps", fps.defaultValue)
+        assertEquals("30fps", CameraCatalog.currentValue(camera, fps))
+        val s24 = camera.copy(capabilities = CameraCapabilities(galaxyS24VideoModes = true, videoCaptureLens = "1x",
+            videoFrameRatesByResolution = mapOf("FHD" to listOf(120, 240))))
+        assertEquals("240fps", CameraCatalog.settingsFor(s24).single { it.id == "slow_motion.frame_rate" }.defaultValue)
+    }
+
+    @Test fun `native LOG at UHD 60 keeps its own pipeline over a verified direct UHD route`() {
+        val caps = CameraCapabilities(availableVideoResolutions = listOf("UHD 4K"),
+            videoFrameRatesByResolution = mapOf("UHD 4K" to listOf(30, 60)), verifiedDirectUhdRates = setOf(60),
+            nativeLogFrameRates = setOf(30, 60))
+        fun iso(log: String) = CameraCatalog.settingsFor(CameraCatalog.launchCameraState(CameraModeId.ProVideo).copy(
+            capabilities = caps, settingValues = mapOf("pro_video.resolution" to "UHD 4K",
+                "pro_video.frame_rate" to "60fps", "pro_video.log" to log))).single { it.id == "pro_video.iso" }
+        // The direct UHD route forces automatic exposure; native LOG keeps manual ISO.
+        assertEquals(listOf("Auto"), iso("Off").options)
+        assertTrue(iso("On").options.size > 1)
     }
 }
 

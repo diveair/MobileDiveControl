@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.platform.ble
 
+import com.mobiledivecontrol.DiveLog
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -514,7 +515,7 @@ class AndroidBleTransport(
 
         reportLines.clear()
         reportLines.addAll(lines)
-        lines.forEach { Log.i(TAG, it) }
+        lines.forEach { DiveLog.i(TAG, it) }
 
         return serviceUuids
     }

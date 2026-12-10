@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.platform
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -91,19 +92,19 @@ class DiveStopNotifier(context: Context) {
             engine.setSpeechRate(0.82f)
             engine.setPitch(0.95f)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) { Log.i("DiveStopVoice", "Speaking $id") }
+                override fun onStart(id: String?) { DiveLog.i("DiveStopVoice", "Speaking $id") }
                 override fun onDone(id: String?) { finishSpeech(id) }
                 @Deprecated("Android legacy callback")
                 override fun onError(id: String?) { Log.e("DiveStopVoice", "Failed $id"); finishSpeech(id) }
             })
             speechReady = true
-            Log.i("DiveStopVoice", "Offline voice ready: ${voice.name}")
+            DiveLog.i("DiveStopVoice", "Offline voice ready: ${voice.name}")
         } }
     }
 
     private fun finishSpeech(id: String?) { handler.post {
         if (id != utterance) return@post
-        Log.i("DiveStopVoice", "Finished $id")
+        DiveLog.i("DiveStopVoice", "Finished $id")
         handler.removeCallbacks(finish)
         handler.postDelayed(finish, (earliestFinishMs - SystemClock.uptimeMillis()).coerceAtLeast(0))
     } }

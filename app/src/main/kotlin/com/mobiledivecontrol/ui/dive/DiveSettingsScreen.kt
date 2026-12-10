@@ -33,7 +33,12 @@ import com.mobiledivecontrol.ui.components.AutoShrinkText
 internal fun diveDepth(meters: Double, metric: Boolean): String =
     String.format(Locale.US, "%.1f %s", if (metric) meters else meters * 3.28084, if (metric) "m" else "ft")
 
-internal fun diveTime(seconds: Long): String = "%d:%02d".format(Locale.US, seconds / 60, seconds % 60)
+/** Minutes and two-digit seconds, as "%d:%02d" prints them, without reading a format for every clock drawn. */
+internal fun diveTime(seconds: Long): String {
+    if (seconds < 0) return "%d:%02d".format(Locale.US, seconds / 60, seconds % 60)
+    val rest = seconds % 60
+    return StringBuilder(8).append(seconds / 60).append(if (rest < 10) ":0" else ":").append(rest).toString()
+}
 
 internal fun logNdlText(profile: DiveProfileState, selected: DiveSession): String {
     val live = selected === profile.active

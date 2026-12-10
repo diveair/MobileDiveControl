@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -1480,7 +1481,7 @@ internal object PanoramaBitmapStitcher {
                     val offset = estimateOffset(previous, current, direction, expectedAdvance)
                     val selectedAdvance = if (horizontal) abs(offset.x) else abs(offset.y)
                     val selectedCross = if (horizontal) offset.y else offset.x
-                    Log.i(
+                    DiveLog.i(
                         TAG,
                         "register frame=$index direction=$direction delta=$delta " +
                             "expected=$expectedAdvance selected=$selectedAdvance " +

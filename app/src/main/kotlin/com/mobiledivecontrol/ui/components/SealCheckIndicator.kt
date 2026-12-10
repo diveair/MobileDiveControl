@@ -61,6 +61,7 @@ import com.mobiledivecontrol.core.SafetyCommand
 import com.mobiledivecontrol.core.VacuumReleaseChoice
 import com.mobiledivecontrol.core.SealConfidence
 import com.mobiledivecontrol.core.SealState
+import com.mobiledivecontrol.core.leakTestCapPrompt
 import com.mobiledivecontrol.theme.DiveColors
 import com.mobiledivecontrol.ui.tutorial.GestureBlue
 import kotlinx.coroutines.delay
@@ -603,7 +604,7 @@ private fun VacuumProgress(fraction: Float, foreground: Color) {
 /**
  * @param fullWidth whether this stage has earned the banner. See the class doc — only two do.
  */
-private data class SealStage(
+internal data class SealStage(
     val headline: String,
     val detail: String? = null,
     val hint: String? = null,
@@ -644,7 +645,7 @@ internal fun leakTestPhase(start: Long?, now: Long): Int = when {
     else -> 2
 }
 
-private fun sealStage(safety: SafetyState, holdPhase: Int, zeroDepth: Boolean): SealStage? {
+internal fun sealStage(safety: SafetyState, holdPhase: Int, zeroDepth: Boolean): SealStage? {
     val m = safety.sealMonitor
     val earlyFailure = (safety.restartFailAgoMinutes ?: m.lostWhileOfflineMinutes)?.takeIf { it >= 0 }?.let {
         if (it < 60) "SEAL FAILED ($it min)" else "SEAL FAILED (${it / 60}h ${it % 60}m)"
@@ -680,14 +681,19 @@ private fun sealStage(safety: SafetyState, holdPhase: Int, zeroDepth: Boolean): 
             m.submergedSinceSealCheck -> "REMEDY ANY WATER OR SALT INGRESS, INSPECT O-RING, BLUE CAP & SILVER AIR DRAIN VALVE"
             else -> "INSPECT O-RING INTEGRITY, CHECK BLUE CAP & SILVER AIR DRAIN VALVE FOR LEAKS"
         }, hint = "then press MENU/OK to confirm", centered = true, background = DiveColors.Warning)
-        Banner.B16 -> if (holdPhase > 0) SealStage(headline = "LEAK TEST", plainChip = true,
-            background = if (holdPhase == 1) DiveColors.Critical else Color.Yellow)
-        else SealStage(headline = "VACUUM LEAK TEST", detail = when (safety.sealState) {
-            SealState.Vacuuming -> vacuumDetail(safety)
-            SealState.MotorStopping, SealState.WaitingForCoverClosed -> "CLOSE THE BLUE CAP"
-            else -> "Checking seal hold. Keep housing out of water."
-        }, hint = if (safety.sealState == SealState.Vacuuming) "Keep housing out of water. DOWN cancels." else null,
-            background = DiveColors.Warning, centered = true)
+        Banner.B16 -> when {
+            // The cap prompt of a leak test is the one VACUUM REACHED shows: blue, and up until
+            // MENU/OK answers it. Once answered, the centre stays clear for the rest of the test.
+            safety.leakTestCapPrompt -> SealStage(headline = "VACUUM LEAK TEST", detail = "CLOSE THE BLUE CAP",
+                hint = CAMERA_CONTROLS_HINT, centered = true, background = DiveColors.DiveCyan)
+            holdPhase > 0 || (safety.checkDismissed && safety.sealState != SealState.Vacuuming) ->
+                SealStage(headline = "LEAK TEST", plainChip = true,
+                    background = if (holdPhase == 2) Color.Yellow else DiveColors.Critical)
+            else -> SealStage(headline = "VACUUM LEAK TEST", detail = if (safety.sealState == SealState.Vacuuming)
+                vacuumDetail(safety) else "Checking seal hold. Keep housing out of water.",
+                hint = if (safety.sealState == SealState.Vacuuming) "Keep housing out of water. DOWN cancels." else null,
+                background = DiveColors.Warning, centered = true)
+        }
         Banner.B17 -> warning("LEAK TEST FAILED — DO NOT DIVE", "Change O-ring. Inspect housing for damage." +
             if (m.failures >= 4) " Contact manufacturer." else "", "DOWN to recheck at surface",
             critical = true, background = DiveColors.CriticalDim)

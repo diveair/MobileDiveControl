@@ -58,7 +58,6 @@ import com.mobiledivecontrol.ui.dive.compactStopVisible
 import com.mobiledivecontrol.core.NavigationArrowMesh
 import com.mobiledivecontrol.core.ProjectedArrowPoint
 import com.mobiledivecontrol.theme.DiveColors
-import com.mobiledivecontrol.ui.camera.ExpertRawCaptureState
 import com.mobiledivecontrol.ui.camera.RecordingClock
 import com.mobiledivecontrol.ui.components.ConnectionStatus
 import com.mobiledivecontrol.ui.components.DepthGauge
@@ -94,6 +93,9 @@ fun CameraHudOverlay(
     hudVisible: Boolean = true,
     onSafetyCommand: (com.mobiledivecontrol.core.SafetyCommand) -> Unit = {},
     onDiveSettingsCommand: ((DiveSettingsCommand) -> Unit)? = null,
+    /** Development builds only: the camera's warning, drawn over the centre banner. */
+    developerWarning: String? = null,
+    onDeveloperWarningShown: (Boolean) -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -108,10 +110,7 @@ fun CameraHudOverlay(
         }
 
         val showReadout = cameraDiveReadoutVisible(state.mode, state.camera)
-        val skyGuideEnabled = remember(state.camera) { skyGuideStatusEnabled(state.camera) }
-        val showSkyBearing = skyGuideEnabled && ExpertRawCaptureState.observerLatitudeDegrees.value != null &&
-            ExpertRawCaptureState.observerLongitudeDegrees.value != null
-        if (lifecycleOwner != null && !compassCovered && (showReadout || showSkyBearing)) {
+        if (lifecycleOwner != null && !compassCovered && showReadout) {
             LifecycleResumeEffect(onCompassMonitoring, lifecycleOwner = lifecycleOwner) {
                 onCompassMonitoring(true)
                 onPauseOrDispose { onCompassMonitoring(false) }
@@ -130,20 +129,6 @@ fun CameraHudOverlay(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     ConnectionStatus(bleState = state.bleConnectionState)
-                }
-                if (skyGuideEnabled) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (showSkyBearing) {
-                            val reading by compassReadings.collectAsState()
-                            formatSkyGuideBearing(reading.headingDegrees?.toFloat()
-                                ?: ExpertRawCaptureState.skyAzimuthDegrees.value, ExpertRawCaptureState.skyAltitudeDegrees.value)
-                        } else "SKY GUIDE",
-                        color = DiveColors.TextPrimary,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    )
                 }
             }
         }
@@ -266,6 +251,12 @@ fun CameraHudOverlay(
             housingBatteryPercent = state.housing.batteryPercent,
             reconnectingSession = state.safety.sealMonitor.wasDisconnected,
             showConnected = linkNotice == LinkNotice.Connected,
+            modifier = Modifier.align(Alignment.Center),
+        )
+        // Over the centre banner, and never over an air message or an underwater seal alert.
+        com.mobiledivecontrol.ui.components.DeveloperWarningBanner(
+            message = developerWarning.takeUnless { airMessageVisible || (showSeal && underwaterSealAlert) },
+            onShown = onDeveloperWarningShown,
             modifier = Modifier.align(Alignment.Center),
         )
         if (onDiveSettingsCommand != null) {
@@ -436,27 +427,6 @@ private fun HeadingReadout(
 
 internal fun cameraDiveReadoutVisible(mode: AppMode, camera: CameraState): Boolean =
     mode != AppMode.Gallery && !camera.panoramaReviewAvailable
-
-/** Optional second line inside the battery/signal pill while Expert RAW Sky Guide is enabled. */
-internal fun skyGuideStatusLabel(
-    camera: CameraState,
-    azimuthDegrees: Float,
-    altitudeDegrees: Float,
-    hasObserverLocation: Boolean,
-): String? {
-    if (!skyGuideStatusEnabled(camera)) return null
-    return if (hasObserverLocation) formatSkyGuideBearing(azimuthDegrees, altitudeDegrees) else "SKY GUIDE"
-}
-
-private fun skyGuideStatusEnabled(camera: CameraState): Boolean {
-    if (camera.activeMode != CameraModeId.ExpertRaw) return false
-    val setting = CameraCatalog.settingsFor(camera).firstOrNull { it.id == "expert.sky_guide" }
-        ?: return false
-    return CameraCatalog.currentValue(camera, setting) == "On"
-}
-
-private fun formatSkyGuideBearing(azimuth: Float, altitude: Float) =
-    "SKY GUIDE  ${azimuth.roundToInt().toString().padStart(3, '0')}°  ${altitude.roundToInt()}° ALT"
 
 /** The selected file resolution, or the photo pixel count when that mode has no size selector. */
 internal fun currentCameraResolutionLabel(camera: CameraState, settings: List<CameraSettingSpec> = CameraCatalog.settingsFor(camera)): String? {

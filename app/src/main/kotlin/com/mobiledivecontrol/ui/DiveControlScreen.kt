@@ -21,6 +21,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -35,6 +37,8 @@ import com.mobiledivecontrol.core.PlatformEffect
 import com.mobiledivecontrol.core.SafetyState
 import com.mobiledivecontrol.theme.DiveColors
 import com.mobiledivecontrol.ui.camera.CameraShellScreen
+import com.mobiledivecontrol.ui.camera.LocalMeteredExposure
+import com.mobiledivecontrol.ui.camera.withoutMeteredExposure
 import com.mobiledivecontrol.ui.camera.PointingGesture
 import com.mobiledivecontrol.platform.CompassReading
 import kotlinx.coroutines.flow.StateFlow
@@ -60,7 +64,6 @@ import com.mobiledivecontrol.ui.welcome.WelcomeSplashScreen
 fun DiveControlScreen(
     state: AppState,
     cameraPermissionGranted: Boolean = false,
-    locationPrerequisitesReady: Boolean = false,
     lifecycleOwner: androidx.lifecycle.LifecycleOwner? = null,
     useMetric: Boolean = true,
     effects: List<PlatformEffect> = emptyList(),
@@ -93,12 +96,12 @@ fun DiveControlScreen(
     bluetoothEnabled: Boolean = true,
     modifier: Modifier = Modifier,
     readCameraState: (() -> com.mobiledivecontrol.core.CameraState)? = null,
+    onDeveloperWarningShown: (Boolean) -> Unit = {},
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         DiveControlContent(
             state = state,
             cameraPermissionGranted = cameraPermissionGranted,
-            locationPrerequisitesReady = locationPrerequisitesReady,
             lifecycleOwner = lifecycleOwner,
             useMetric = useMetric,
             effects = effects,
@@ -118,6 +121,7 @@ fun DiveControlScreen(
             onDiveSettingsCommand = onDiveSettingsCommand,
             onSafetyCommand = onSafetyCommand,
             bluetoothEnabled = bluetoothEnabled,
+            onDeveloperWarningShown = onDeveloperWarningShown,
         )
 
         // Android owns the permission dialog itself. Keep the opaque housing artwork underneath it
@@ -175,7 +179,6 @@ internal fun animatedContentMode(mode: AppMode): AppMode = when (mode) {
 private fun DiveControlContent(
     state: AppState,
     cameraPermissionGranted: Boolean,
-    locationPrerequisitesReady: Boolean,
     lifecycleOwner: androidx.lifecycle.LifecycleOwner?,
     useMetric: Boolean,
     effects: List<PlatformEffect>,
@@ -195,15 +198,25 @@ private fun DiveControlContent(
     onSafetyCommand: (com.mobiledivecontrol.core.SafetyCommand) -> Unit,
     bluetoothEnabled: Boolean = true,
     readCameraState: (() -> com.mobiledivecontrol.core.CameraState)? = null,
+    onDeveloperWarningShown: (Boolean) -> Unit = {},
 ) {
+    // The live metered readout (Auto ISO / shutter / WB / EV) arrives up to twice a second and is
+    // printed by a handful of chips. The HUD tree gets a state with that field cleared, so a
+    // metered-only tick changes none of its parameters and the whole tree skips; the chips read
+    // the live value through LocalMeteredExposure. The preview host keeps the full live state:
+    // the camera controller must see every tick exactly as before.
+    val displayState = state.withoutMeteredExposure()
+    val liveCameraState = rememberUpdatedState(state.camera)
+    val meteredExposure = rememberUpdatedState(state.camera.meteredExposure)
     val liveWaterPressure = com.mobiledivecontrol.ui.components.rememberLivePressure(
-        state.safety.waterPressureKpa, state.waterPressureTelemetry, state.housing.connected,
+        displayState.safety.waterPressureKpa, displayState.waterPressureTelemetry, displayState.housing.connected,
     )
     // Show test alerts over the real camera without changing the active mode or real dive/safety state.
-    val displayMode = if (state.mode == AppMode.DiveSettings && state.airAlerts.simulation != null)
-        AppMode.CameraLive else state.mode
+    val displayMode = if (displayState.mode == AppMode.DiveSettings && displayState.airAlerts.simulation != null)
+        AppMode.CameraLive else displayState.mode
+    CompositionLocalProvider(LocalMeteredExposure provides meteredExposure) {
     CameraHudOverlay(
-        state = state.copy(mode = displayMode),
+        state = displayState.copy(mode = displayMode),
         lifecycleOwner = lifecycleOwner,
         liveWaterPressureKpa = liveWaterPressure,
         useMetric = useMetric,
@@ -215,6 +228,10 @@ private fun DiveControlContent(
         hudVisible = displayMode != AppMode.Diagnostics && displayMode != AppMode.DiveSettings,
         onSafetyCommand = onSafetyCommand,
         onDiveSettingsCommand = onDiveSettingsCommand.takeUnless { compassCovered },
+        developerWarning = if (displayMode == AppMode.CameraLive || displayMode == AppMode.CameraAdjust)
+            cameraFailureBannerMessage(displayState.lastWarning, displayState.safety.sealMonitor.banner, displayState.safety.warning)
+        else null,
+        onDeveloperWarningShown = onDeveloperWarningShown,
     ) {
         AnimatedContent(
             // CameraLive <-> CameraAdjust used to create two CameraShellScreen instances during
@@ -229,50 +246,51 @@ private fun DiveControlContent(
         ) { mode ->
             when (mode) {
                 AppMode.CameraLive, AppMode.CameraAdjust -> CameraShellScreen(
-                    safetyStopActive = state.diveProfile.stopActive,
-                    vacuumMenuAvailable = state.vacuumMenuAvailable,
-                    cameraState = state.camera,
-                    safetyState = state.safety.copy(waterPressureKpa = liveWaterPressure),
+                    safetyStopActive = displayState.diveProfile.stopActive,
+                    vacuumMenuAvailable = displayState.vacuumMenuAvailable,
+                    cameraState = displayState.camera,
+                    safetyState = displayState.safety.copy(waterPressureKpa = liveWaterPressure),
                     cameraPermissionGranted = cameraPermissionGranted,
-                    locationPrerequisitesReady = locationPrerequisitesReady,
                     lifecycleOwner = lifecycleOwner,
                     effects = effects,
                     onEffectsConsumed = onEffectsConsumed,
                     onDetectedLenses = onDetectedLenses,
                     onCapabilities = onCapabilities,
                     readCameraState = readCameraState,
+                    liveCameraState = liveCameraState,
                     onMeteredExposure = onMeteredExposure,
                     onPointingGesture = onPointingGesture,
                     onCameraCommand = onCameraCommand,
                     compassReadings = compassReadings,
-                    warningMessage = cameraFailureBannerMessage(state.lastWarning, state.safety.sealMonitor.banner, state.safety.warning),
                 )
-                AppMode.Safety -> SafetyScreen(safety = state.safety)
+                AppMode.Safety -> SafetyScreen(safety = displayState.safety)
                 AppMode.Diagnostics -> DiagnosticsScreen(
-                    state = state,
+                    state = displayState,
                     onCommand = onDiagnosticsCommand,
                 )
                 AppMode.PhoneCursor, AppMode.PhoneTarget -> PhoneControlPlaceholder(mode = mode)
-                AppMode.DiveSettings -> if (state.airAlerts.menuOpen) {
-                    com.mobiledivecontrol.ui.dive.DiveAlertsScreen(state, onDiveSettingsCommand)
+                AppMode.DiveSettings -> if (displayState.airAlerts.menuOpen) {
+                    com.mobiledivecontrol.ui.dive.DiveAlertsScreen(displayState, onDiveSettingsCommand)
                 } else com.mobiledivecontrol.ui.dive.DiveSettingsScreen(
-                    profile = state.diveProfile,
+                    profile = displayState.diveProfile,
                     useMetric = useMetric,
                     onCommand = onDiveSettingsCommand,
                 )
                 AppMode.Gallery -> com.mobiledivecontrol.ui.gallery.GalleryScreen(
-                    galleryState = state.gallery,
+                    galleryState = displayState.gallery,
                     onCommand = onGalleryCommand,
                 )
             }
         }
     }
+    }
 }
 
 /**
- * The camera's amber banner is reserved for failures the camera controls can resolve. Connection,
- * permission, and seal states already have dedicated UI; repeating them here creates the exact
- * stacked "HOUSING DISCONNECTED" / "HOUSING NOT CONNECTED" duplication the user cannot dismiss.
+ * The camera's amber banner, shown by development builds only (DeveloperWarningBanner), is reserved
+ * for failures the camera controls can resolve. Connection, permission, and seal states already
+ * have dedicated UI; repeating them here creates the exact stacked "HOUSING DISCONNECTED" /
+ * "HOUSING NOT CONNECTED" duplication.
  */
 internal fun cameraFailureBannerMessage(message: String?, sealBanner: Banner = Banner.B00, sealWarning: String? = null): String? {
     if (sealBanner == Banner.ConfirmRelease || sealBanner == Banner.Release) return null

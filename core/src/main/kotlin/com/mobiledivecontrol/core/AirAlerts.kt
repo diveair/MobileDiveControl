@@ -218,7 +218,12 @@ object AirAlertEngine {
         val stopDepth = minOf(depth, settings.stopDepthMeters.toDouble())
         val ascentRate = airAscentBudgetMetersPerMinute(dive, nowMs)
         val ascent = (depth - stopDepth).coerceAtLeast(0.0) / ascentRate
-        val stopMinutes = if (dive.active?.stopRecommended == true) settings.stopDurationSeconds / 60.0 else 0.0
+        val session = dive.active
+        val stopMinutes = when {
+            session?.stopRecommended != true -> 0.0
+            session.stopShallowMs <= 0 -> settings.stopDurationMinutes
+            else -> session.stopRequiredMs / 60_000.0 // Lengthened by time above the stop band.
+        }
         val ascentGas = rate * (ascent * (1 + (depth + stopDepth) / 20.0) +
             stopMinutes * (1 + stopDepth / 10.0) + stopDepth / ascentRate * (1 + stopDepth / 20.0))
         val bottom = ((pressure - air.settings.reserveBar - ascentGas) / (rate * (1 + depth / 10.0))).coerceAtLeast(0.0)

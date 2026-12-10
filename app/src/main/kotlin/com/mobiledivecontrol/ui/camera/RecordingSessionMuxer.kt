@@ -1,5 +1,7 @@
 package com.mobiledivecontrol.ui.camera
 
+import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaCodec
@@ -9,6 +11,7 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 import com.mobiledivecontrol.core.RecordingSaveLocation
 import java.io.File
@@ -90,6 +93,38 @@ internal object RecordingSessionMuxer {
         }
     }
 
+    /**
+     * Publishes a session as one clip. When a multi-segment join fails, for example because a
+     * take kept after an encoder error has no MP4 index, each take is published on its own as
+     * '<name>_N.mp4' so no recorded footage stays private. A take is deleted only after its own
+     * copy is published, so a later retry never duplicates a clip.
+     */
+    fun publishSession(
+        context: Context,
+        segmentFiles: List<File>,
+        displayName: String,
+        location: RecordingSaveLocation,
+    ): Result<List<Pair<String, Uri>>> {
+        val joined = publish(context, segmentFiles, displayName, location)
+        if (joined.isSuccess || segmentFiles.size < 2) return joined.map { uri -> listOf(displayName to uri) }
+        android.util.Log.w(
+            "DiveCameraCtrl",
+            "Recording join failed; publishing ${segmentFiles.size} takes separately",
+            joined.exceptionOrNull(),
+        )
+        val clips = ArrayList<Pair<String, Uri>>(segmentFiles.size)
+        for ((index, take) in segmentFiles.withIndex()) {
+            val name = partDisplayName(displayName, index)
+            val uri = publishPreparedFile(context, take, name, location).getOrElse { error ->
+                return Result.failure(error)
+            }
+            take.delete()
+            com.mobiledivecontrol.DiveLog.i("DiveCameraCtrl", "Recording take published separately as $name: $uri")
+            clips += name to uri
+        }
+        return Result.success(clips)
+    }
+
     fun buildReview(segmentFiles: List<File>, outputFile: File): Result<Uri> = runCatching {
         require(segmentFiles.isNotEmpty()) { "A recording session has no segments" }
         if (segmentFiles.size == 1) {
@@ -121,7 +156,8 @@ internal object RecordingSessionMuxer {
         require(timestampScale.isFinite() && timestampScale > 0 && playbackFrameRate.isFinite() && playbackFrameRate > 0)
         val video = MediaExtractor()
         val audio = MediaExtractor()
-        val audioFile = File(outputFile.parentFile, outputFile.nameWithoutExtension + "-audio.m4a")
+        // Cache, not the take's folder: Android refuses audio files in the shared DCIM workspace.
+        val audioFile = File(context.cacheDir, outputFile.nameWithoutExtension + "-audio.m4a")
         try {
             video.setDataSource(inputFile.absolutePath)
             fun MediaExtractor.track(type: String) = (0 until trackCount).firstOrNull {
@@ -180,9 +216,13 @@ internal object RecordingSessionMuxer {
         outputFile
     }.onFailure { outputFile.delete() }
 
-    /** Preserve every captured frame; changing the MP4 clock does not require decoding video. */
-    fun retimeHighSpeed(inputFile: File, outputFile: File, playbackFps: Double): Result<File> = runCatching {
-        require(playbackFps.isFinite() && playbackFps > 0)
+    /**
+     * Lossless constant-frame-rate copy of a silent take: the picture at presentation position k
+     * lands exactly on frame k of [clock]. [ranks] maps each sample, in decode order, to that
+     * position (see [presentationRanks]); decode order, sync flags and every encoded byte are kept.
+     */
+    fun retimeToFrameClock(inputFile: File, outputFile: File, clock: FrameClock, ranks: IntArray): Result<File> = runCatching {
+        require(inputFile != outputFile && inputFile.isFile && ranks.isNotEmpty())
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(inputFile.absolutePath)
@@ -190,7 +230,7 @@ internal object RecordingSessionMuxer {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             }
             val format = extractor.getTrackFormat(track)
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, playbackFps.roundToInt())
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, clock.roundedFps)
             // The source duration belongs to the sensor clock, not the playback clock.
             format.removeKey(MediaFormat.KEY_DURATION)
             extractor.selectTrack(track)
@@ -201,19 +241,21 @@ internal object RecordingSessionMuxer {
                 muxer.start()
                 val buffer = ByteBuffer.allocateDirect(COPY_BUFFER_BYTES)
                 val info = MediaCodec.BufferInfo()
-                var frames = 0L
+                var frames = 0
                 while (true) {
                     buffer.clear()
                     val size = extractor.readSampleData(buffer, 0)
                     if (size < 0) break
-                    info.set(0, size, (frames * 1_000_000.0 / playbackFps).toLong(), muxerSampleFlags(extractor.sampleFlags))
+                    check(frames < ranks.size) { "More video samples than the MP4 tables declare" }
+                    info.set(0, size, clock.ptsUs(ranks[frames].toLong()), muxerSampleFlags(extractor.sampleFlags))
                     muxer.writeSampleData(outputTrack, buffer, info)
                     frames++
                     if (!extractor.advance()) break
                 }
-                require(frames > 0) { "No high-speed frames captured" }
+                check(frames == ranks.size) { "Read $frames video samples; the MP4 tables declare ${ranks.size}" }
                 muxer.stop()
-                android.util.Log.i("DiveHighSpeed", "Lossless playback clock: frames=$frames playbackFps=$playbackFps durationUs=${frames * 1_000_000.0 / playbackFps}")
+                com.mobiledivecontrol.DiveLog.i("DiveHighSpeed", "Lossless playback clock: frames=$frames " +
+                    "playbackFps=${clock.numerator}/${clock.denominator} durationUs=${clock.ptsUs(frames.toLong())}")
             } finally { muxer.release() }
         } finally { extractor.release() }
         outputFile
@@ -236,14 +278,103 @@ internal object RecordingSessionMuxer {
             ),
         ) { "MediaStore did not create an output row" }
         try {
-            resolver.openOutputStream(outputUri, "w")?.use { output ->
-                preparedFile.copyEncodedMediaTo(output, COPY_BUFFER_BYTES)
-            } ?: error("MediaStore did not open the output stream")
-            publishPendingRow(resolver, outputUri)
+            if (!(RecordingWorkspace.isShared(preparedFile) && moveIntoRow(context, preparedFile, outputUri))) {
+                resolver.openOutputStream(outputUri, "w")?.use { output ->
+                    preparedFile.copyEncodedMediaTo(output, COPY_BUFFER_BYTES)
+                } ?: error("MediaStore did not open the output stream")
+                publishPendingRow(resolver, outputUri)
+            }
             outputUri
         } catch (error: Throwable) {
-            runCatching { resolver.delete(outputUri, null, null) }
+            // Never drop a row that holds the only copy of a take; recovery publishes it instead.
+            if (preparedFile.isFile) runCatching { resolver.delete(outputUri, null, null) }
             throw error
+        }
+    }
+
+    /**
+     * Zero-copy Save: renames a take in the shared workspace onto its pending gallery row's own file
+     * and publishes the row, so MediaProvider names, scans and owns it exactly as after a copy (about
+     * 10 ms instead of a full read and write of the clip). False, with nothing moved, when the row
+     * has no file path; the caller then copies. A private marker holding the take's path covers the
+     * rename, so recovery finishes or undoes a Save that process death interrupts.
+     */
+    private fun moveIntoRow(context: Context, take: File, uri: Uri): Boolean {
+        val resolver = context.contentResolver
+        val target = pendingRow(resolver, uri)?.first?.let(::File) ?: return false
+        val marker = RecordingWorkspace.publishMarker(context, ContentUris.parseId(uri))
+        marker.parentFile?.mkdirs()
+        marker.writeText(take.path)
+        target.parentFile?.mkdirs()
+        if (!take.renameTo(target)) {
+            marker.delete()
+            return false
+        }
+        try {
+            publishPendingRow(resolver, uri)
+        } catch (error: Throwable) {
+            // Undo while the row is still pending; if the take cannot come back, the marker stays.
+            if (target.renameTo(take)) marker.delete()
+            throw error
+        }
+        marker.delete()
+        return true
+    }
+
+    /**
+     * Recovery: settles a zero-copy Save that process death interrupted. A take still in the
+     * workspace never moved, so its empty row goes; a take in its row is published.
+     */
+    fun settleMove(context: Context, take: File, rowId: Long) {
+        val resolver = context.contentResolver
+        val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, rowId)
+        val (path, pending) = pendingRow(resolver, uri) ?: run {
+            if (!take.isFile) android.util.Log.e("DiveCameraCtrl", "Interrupted Save of $take left no gallery row")
+            return
+        }
+        when {
+            !pending -> Unit
+            take.isFile || File(path).length() <= 0L -> resolver.delete(uri, null, null)
+            else -> publishPendingRow(resolver, uri)
+        }
+    }
+
+    /** The row's file path and pending state, pending rows included; null before Android 11. */
+    @Suppress("DEPRECATION")
+    private fun pendingRow(resolver: ContentResolver, uri: Uri): Pair<String, Boolean>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val args = Bundle().apply { putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE) }
+        return resolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.IS_PENDING), args, null)
+            ?.use { cursor ->
+                if (!cursor.moveToFirst()) null else cursor.getString(0)?.let { path -> path to (cursor.getInt(1) != 0) }
+            }
+    }
+
+    /**
+     * The playback clock without a full-file pass: rewrites only [file]'s MP4 index in place, with
+     * any audio processed at the same speed and appended. A layout the editor does not know fails
+     * before anything is written, leaving [file] for the remux.
+     */
+    fun retimeInPlace(context: Context, file: File, timestampScale: Double): Result<File> = runCatching {
+        require(timestampScale.isFinite() && timestampScale > 0)
+        val audio = if (!hasAudioTrack(file)) null else File(context.cacheDir, file.nameWithoutExtension + "-audio.m4a")
+        try {
+            audio?.let { exportPlaybackAudio(context, file, it, 1.0 / timestampScale) }
+            Mp4IndexEditor.retime(file, Mp4IndexEditor.Clock.Scale(timestampScale), audio).getOrThrow()
+        } finally {
+            audio?.delete()
+        }
+    }
+
+    private fun hasAudioTrack(file: File): Boolean {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            return (0 until extractor.trackCount).any {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            }
+        } finally {
+            extractor.release()
         }
     }
 
@@ -420,12 +551,19 @@ internal object RecordingSessionMuxer {
         outputUri: Uri,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            resolver.update(
+            val updated = resolver.update(
                 outputUri,
                 ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
                 null,
                 null,
             )
+            // A row left pending is purged by MediaProvider after about a week. Never report it
+            // as published: the caller then removes it and keeps the private take instead.
+            check(updated > 0) { "MediaStore did not publish $outputUri" }
         }
     }
 }
+
+/** 'DiveControl_<ts>.mp4', take index 0 -> 'DiveControl_<ts>_1.mp4'. */
+internal fun partDisplayName(displayName: String, index: Int): String =
+    "${displayName.substringBeforeLast('.')}_${index + 1}.mp4"

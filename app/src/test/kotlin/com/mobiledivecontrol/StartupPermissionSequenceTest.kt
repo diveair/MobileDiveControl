@@ -196,7 +196,6 @@ class StartupPermissionSequenceTest {
         val nativeGroups = startupRuntimePermissionGroups(35, nativeBluetooth).map { group -> group.map { it.first } }
         val expected = listOf(nativeBluetooth, listOf(Manifest.permission.CAMERA),
             listOf(Manifest.permission.RECORD_AUDIO),
-            listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION),
             listOf(Manifest.permission.POST_NOTIFICATIONS))
         val granted = mutableSetOf<String>()
         expected.forEach { permissions ->

@@ -43,6 +43,23 @@ class RecordingJoinInstrumentation : Instrumentation() {
                     }
                     check(abs(actual.durationUs - (2 * segmentDuration + source.durationUs)) <= 1_000L)
                 }
+                // A take kept after a recorder error: MPEG4Writer's header and frames, but no index.
+                check(segment.holdsEncodedMedia() && segment.holdsIndexedMedia())
+                val bytes = segment.readBytes()
+                val boxes = topLevelBoxes(bytes)
+                val ftyp = boxes.first()
+                check(ftyp.type == "ftyp") { "The asset starts with ${ftyp.type}" }
+                val mdat = boxes.single { it.type == "mdat" }
+                val header = bytes.copyOfRange(ftyp.start, ftyp.end)
+                val headerOnly = File(directory, "header-only.mp4").apply { writeBytes(header) }
+                check(!headerOnly.holdsEncodedMedia() && !headerOnly.holdsIndexedMedia())
+                val interrupted = File(directory, "interrupted.mp4").apply {
+                    writeBytes(header + "????mdat".toByteArray(Charsets.US_ASCII) +
+                        bytes.copyOfRange(mdat.payload, minOf(mdat.end, mdat.payload + 65_536)))
+                }
+                check(interrupted.holdsEncodedMedia() && !interrupted.holdsIndexedMedia())
+                // Such a take cannot be joined, so its session publishes every take separately.
+                check(RecordingSessionMuxer.buildReview(listOf(segment, interrupted), File(directory, "partial.mp4")).isFailure)
             } finally {
                 directory.deleteRecursively()
             }
@@ -52,6 +69,29 @@ class RecordingJoinInstrumentation : Instrumentation() {
     }
 
     private data class Track(val mime: String, val durationUs: Long, val pts: List<Long>, val hashes: List<String>)
+
+    private data class Box(val type: String, val start: Int, val payload: Int, val end: Int)
+
+    private fun topLevelBoxes(bytes: ByteArray): List<Box> {
+        val buffer = ByteBuffer.wrap(bytes)
+        val boxes = mutableListOf<Box>()
+        var at = 0
+        while (bytes.size - at >= 8) {
+            val size = buffer.getInt(at).toLong() and 0xFFFF_FFFFL
+            val type = String(bytes, at + 4, 4, Charsets.US_ASCII)
+            val header = if (size == 1L) 16 else 8
+            val length = when (size) {
+                0L -> (bytes.size - at).toLong()
+                1L -> if (bytes.size - at >= 16) buffer.getLong(at + 8) else -1L
+                else -> size
+            }
+            check(length >= header && length <= bytes.size - at) { "Malformed asset box $type at $at" }
+            val end = at + length.toInt() // bounded by bytes.size above
+            boxes += Box(type, at, at + header, end)
+            at = end
+        }
+        return boxes
+    }
 
     private fun readTrack(file: File, mime: String): Track {
         val extractor = MediaExtractor()

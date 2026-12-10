@@ -1,6 +1,5 @@
 package com.mobiledivecontrol.core
 
-import kotlin.math.abs
 
 /** Declared open-circuit breathing mix. */
 data class DiveGas(val oxygenPercent: Int = 21, val heliumPercent: Int = 0) {
@@ -25,12 +24,23 @@ data class DiveSettings(
         require(stopDepthMeters == 0 || stopDepthMeters in 3..6)
         require(stopDurationSeconds in 180..300)
     }
+    /** The set stop time as the stop clock and the air budget read it on every pass, worked out once. */
+    val stopDurationMs: Long = stopDurationSeconds * 1000L
+    val stopDurationMinutes: Double = stopDurationSeconds / 60.0
 }
 
 enum class StopMotion { Ascending, Steady, Descending, Measuring }
 
 fun stopMotion(rate: Double?): StopMotion = when {
     rate == null || !rate.isFinite() -> StopMotion.Measuring
+    rate <= -0.6 -> StopMotion.Ascending
+    rate >= 0.6 -> StopMotion.Descending
+    else -> StopMotion.Steady
+}
+
+/** The same motion, with [unmeasured] as the answer while there is no speed. */
+fun stopMotion(rate: Double?, unmeasured: StopMotion): StopMotion = when {
+    rate == null || !rate.isFinite() -> unmeasured
     rate <= -0.6 -> StopMotion.Ascending
     rate >= 0.6 -> StopMotion.Descending
     else -> StopMotion.Steady
@@ -84,12 +94,19 @@ data class DiveSession(
     val continuation: DiveContinuation = DiveContinuation.None,
     val diverReserveConfirmations: Int = 0,
     val lastReserveConfirmationElapsedMs: Long? = null,
+    /**
+     * Fresh time observed shallower than the stop's band since this stop began. It lengthens the
+     * stop (stopExtensionMs). Not saved: after an app restart an unfinished stop starts again at its set time.
+     */
+    val stopShallowMs: Long = 0,
 ) {
     /** Eligibility is independent of the hold target. Never suppress a known NDL obligation. */
     val stopRecommended: Boolean get() = maxDepthMeters > DiveProfileTracker.STOP_QUALIFYING_DEPTH_METERS || limitReached
     val requiredByKnownProfile: Boolean get() = maxDepthMeters >= 30.0 || limitReached
-    val remainingSeconds: Int get() = ((settings.stopDurationSeconds * 1000L - stopElapsedMs + 999) / 1000)
-        .coerceAtLeast(0).toInt()
+    /** The set stop time plus what time above the band has added. */
+    val stopRequiredMs: Long get() = settings.stopDurationMs +
+        DiveProfileTracker.stopExtensionMs(settings.stopDurationSeconds, stopShallowMs)
+    val remainingSeconds: Int get() = ((stopRequiredMs - stopElapsedMs + 999) / 1000).coerceAtLeast(0).toInt()
 }
 
 data class DiveProfileState(
@@ -125,11 +142,15 @@ data class DiveProfileState(
     /** True during a return from the deeper guidance band until the target is reached. */
     val returningFromDeep: Boolean = false,
     val depthLossStartedMs: Long? = null,
+    /** True on the way back down from the too-shallow limit until the depth readout shows the target again. */
+    val returningFromShallow: Boolean = false,
+    /** The motion last measured before the readings broke off; Measuring when none has been measured yet. */
+    val lastMotion: StopMotion = StopMotion.Measuring,
 ) {
     fun manualRemainingSeconds(nowMs: Long): Long {
         val session = active ?: return 0
         val elapsed = depthLossStartedMs?.let { (nowMs - it).coerceAtLeast(0) } ?: 0
-        return ((session.settings.stopDurationSeconds * 1000L - session.stopElapsedMs - elapsed + 999) / 1000).coerceAtLeast(0)
+        return ((session.stopRequiredMs - session.stopElapsedMs - elapsed + 999) / 1000).coerceAtLeast(0)
     }
     val requiredDecompressionCeilingMeters: Double? get() = decompression.readings?.ceilingMeters?.takeIf {
         decompression.history == DecoHistory.Tracking && it > 0.0
@@ -138,8 +159,21 @@ data class DiveProfileState(
         (stopDecompressionPaused && decompression.history != DecoHistory.Tracking)
     val selectedSavedLog: DiveSession? get() = logs.getOrNull(logIndex - if (active != null) 1 else 0)
     val stopActive: Boolean get() = active?.let { it.stopStarted && it.phase != DiveStopPhase.Complete } == true
-    val continuationPending: Boolean get() = stopActive && !decompressionHold && sensorAvailable && !atSurface &&
-        active?.let { it.continuation == DiveContinuation.AwaitingConfirmation && it.phase == DiveStopPhase.TooDeep } == true
+    /**
+     * The motion to show: the measured one or, until a new rate exists after a break in the readings,
+     * the one last measured before it, the diver's most likely state. Measuring only when neither
+     * exists.
+     */
+    val likelyMotion: StopMotion get() = stopMotion(verticalMetersPerMinute, lastMotion)
+    /**
+     * True while the DIVE CONTINUING prompt awaits the diver. The prompt's own latch is tested first: it is clear on
+     * almost every reading, and every card and button press asks. In the TooDeep phase a started stop is an active one.
+     */
+    val continuationPending: Boolean get() {
+        val dive = active ?: return false
+        return dive.continuation == DiveContinuation.AwaitingConfirmation && dive.phase == DiveStopPhase.TooDeep && dive.stopStarted &&
+            !decompressionHold && sensorAvailable && !atSurface
+    }
     val atSurface: Boolean get() = sensorAvailable && depthMeters?.let { it <= DiveProfileTracker.SURFACE_END_METERS } == true
     fun stopBannerVisible(housingConnected: Boolean): Boolean {
         val dive = active ?: return false
@@ -149,7 +183,7 @@ data class DiveProfileState(
         if (sensorAvailable && dive.phase == DiveStopPhase.TooDeep && dive.continuation == DiveContinuation.ConfirmedByDiver &&
             depthMeters?.let { compareStopDepth(it, dive.settings.stopDepthMeters + 1.5) >= 0 } == true) return false
         if (dive.phase == DiveStopPhase.TooDeep && !continuationPending &&
-            stopMotion(verticalMetersPerMinute) == StopMotion.Ascending &&
+            likelyMotion == StopMotion.Ascending &&
             depthMeters?.let { compareStopDepth(it, dive.settings.stopDepthMeters + 1.5) > 0 } == true) return false
         return dive.stopStarted
     }
@@ -173,6 +207,20 @@ object DiveProfileTracker {
     const val SURFACE_CONFIRM_MS = 180_000L
     const val SURFACE_SHUTDOWN_CONFIRM_MS = 10_000L
     const val SURFACE_END_METERS = 0.8
+    /** Time above the stop band is counted up to here; from here on the stop is 1.5 times its set length. */
+    const val STOP_SHALLOW_LIMIT_MS = 60_000L
+
+    /**
+     * What time above the stop band adds to the stop: under a minute adds one minute, a minute or
+     * more makes the stop 1.5 times its set length. These are the US Navy Diving Manual's figures
+     * for a shallow stop left early (Rev 7, Table 9-3), applied to the time above the band; no
+     * recreational table gives one. Sources and limits are in docs/DIVE_PROFILE.md.
+     */
+    fun stopExtensionMs(stopDurationSeconds: Int, shallowMs: Long): Long = when {
+        shallowMs <= 0 -> 0
+        shallowMs < STOP_SHALLOW_LIMIT_MS -> 60_000
+        else -> stopDurationSeconds * 500L
+    }
 
     /** Retire the previously requested 0 m bench checkpoint before enabling normal diving. */
     fun forLiveDiving(state: DiveProfileState): DiveProfileState {
@@ -185,6 +233,13 @@ object DiveProfileTracker {
             stopPresentation = if (surfaceRun != null) DiveStopPresentation.Dismissed else state.stopPresentation)
     }
 
+    /**
+     * The motion to keep as [state] takes its next reading or loses its depth. Unbroken readings carry it along.
+     * A break keeps the motion last measured, through any number of breaks, until a new rate replaces it.
+     */
+    private fun keptMotion(state: DiveProfileState, continuous: Boolean): StopMotion =
+        if (continuous || !state.sensorAvailable) state.lastMotion else state.likelyMotion
+
     fun unavailable(state: DiveProfileState, nowMs: Long = pressureMonotonicMs()): DiveProfileState {
         // Only fresh surface evidence can close a dive when the housing is switched off.
         // A link loss at depth remains an incomplete, active dive.
@@ -192,7 +247,7 @@ object DiveProfileTracker {
             finishAtSurface(state) else state
         return surfaced.copy(
             sensorAvailable = false, depthMeters = null, verticalMetersPerMinute = null,
-            returningFromDeep = false,
+            lastMotion = keptMotion(state, continuous = false),
             depthLossStartedMs = if (surfaced.stopActive) state.depthLossStartedMs ?: nowMs else null,
             stopDecompressionPaused = surfaced.decompressionHold,
             surfaceConfirmedBeforeLoss = state.surfaceConfirmedBeforeLoss || (state.atSurface &&
@@ -216,7 +271,7 @@ object DiveProfileTracker {
         val log = dive.copy(elapsedMs = end, samples = dive.samples.filter { it.elapsedMs <= end },
             outcome = outcome, surfaceElapsedMs = 0)
         return state.copy(active = null, logs = (listOf(log) + state.logs).take(MAX_LOGS),
-            logIndex = 0, stopPresentation = DiveStopPresentation.Dismissed, lastAlert = null)
+            logIndex = 0, stopPresentation = DiveStopPresentation.Dismissed, lastAlert = null, returningFromShallow = false)
     }
 
     fun tick(state: DiveProfileState, nowMs: Long, connected: Boolean): DiveProfileState {
@@ -244,25 +299,28 @@ object DiveProfileTracker {
                 depthMeters, nowMs, epochMs)
         }
         val dt = if (continuous) delta!! else 0L
-        val rateWindow = ((if (continuous) state.rateWindow else emptyList()) + DiveSample(nowMs, depthMeters))
-            .filter { nowMs - it.elapsedMs <= 5_000L }.takeLast(100)
+        // The last 5 s of readings and this one, the newest 100 at most. Built in one list, as this runs for every reading.
+        val previous = if (continuous) state.rateWindow else emptyList()
+        val recent = ArrayList<DiveSample>(previous.size + 1)
+        previous.filterTo(recent) { nowMs - it.elapsedMs <= 5_000L }
+        recent += DiveSample(nowMs, depthMeters)
+        val rateWindow: List<DiveSample> = if (recent.size > 100) recent.takeLast(100) else recent
         val first = rateWindow.first()
         val rate = if (nowMs - first.elapsedMs >= 1_000) {
             (depthMeters - first.depthMeters) * 60_000.0 / (nowMs - first.elapsedMs)
         } else null
         val decompressionRequired = state.decompressionHold
-        var next = state.copy(depthMeters = depthMeters, sensorAvailable = true, surfaceConfirmedBeforeLoss = false, lastSampleMs = nowMs,
-            verticalMetersPerMinute = rate, rateWindow = rateWindow, stopDecompressionPaused = decompressionRequired,
-            depthLossStartedMs = null)
         var dive = state.active ?: if (depthMeters >= 1.5 || triggerAtSurface) {
             DiveSession(epochMs, if (triggerAtSurface) state.settings.copy(stopDepthMeters = 0) else state.settings,
                 profileIncomplete = depthMeters > 3.0)
-        } else return next
+        } else return state.copy(depthMeters = depthMeters, sensorAvailable = true, surfaceConfirmedBeforeLoss = false,
+            lastSampleMs = nowMs, verticalMetersPerMinute = rate, rateWindow = rateWindow,
+            stopDecompressionPaused = decompressionRequired, depthLossStartedMs = null, lastMotion = keptMotion(state, continuous))
         // Temporary live bench trigger, explicitly requested by the user. Same samples, timer,
         // alerts, UI and persistent log; only the entry condition and target depth differ.
         if (triggerAtSurface && dive.settings.stopDepthMeters != 0) {
             dive = dive.copy(settings = dive.settings.copy(stopDepthMeters = 0), phase = DiveStopPhase.Armed,
-                stopElapsedMs = 0, stopStarted = false)
+                stopElapsedMs = 0, stopStarted = false, stopShallowMs = 0)
         }
         val elapsed = dive.elapsedMs + if (state.active != null)
             (delta ?: (epochMs - dive.startedAtEpochMs - dive.elapsedMs)).coerceAtLeast(0L) else 0L
@@ -291,6 +349,7 @@ object DiveProfileTracker {
         var phase = dive.phase
         var progress = dive.stopElapsedMs
         var started = dive.stopStarted
+        var shallow = dive.stopShallowMs
         var shallowestAfterStop = if (phase == DiveStopPhase.Complete)
             minOf(dive.shallowestAfterStopMeters ?: state.depthMeters ?: depthMeters, depthMeters) else null
         var alert: DiveStopAlert? = null
@@ -303,6 +362,7 @@ object DiveProfileTracker {
             phase = DiveStopPhase.Armed
             progress = 0
             started = false
+            shallow = 0
             shallowestAfterStop = null
         }
         if (phase == DiveStopPhase.Watching && (triggerAtSurface || dive.stopRecommended)) phase = DiveStopPhase.Armed
@@ -320,17 +380,20 @@ object DiveProfileTracker {
                 triggerAtSurface && depthMeters < 0.0 -> DiveStopPhase.TooShallow
                 triggerAtSurface && depthMeters > 1.0 -> DiveStopPhase.TooDeep
                 triggerAtSurface -> DiveStopPhase.Holding
-                compareStopDepth(depthMeters, target - 1.5) <= 0 ||
-                    (dive.phase == DiveStopPhase.TooShallow && compareStopDepth(depthMeters, target) < 0) ->
-                    DiveStopPhase.TooShallow
+                compareStopDepth(depthMeters, target - 1.5) <= 0 -> DiveStopPhase.TooShallow
                 deepEdge > 0 || (deepEdge == 0 && motion != StopMotion.Ascending) -> DiveStopPhase.TooDeep
                 else -> DiveStopPhase.Holding
             }
+            // Time above the band lengthens the stop; counting resumes with the first reading back
+            // inside it. dt is below the stale limit, so neither branch can overflow or go negative.
+            if (phase == DiveStopPhase.TooShallow) shallow =
+                if (shallow >= STOP_SHALLOW_LIMIT_MS - dt) STOP_SHALLOW_LIMIT_MS else maxOf(shallow + dt, 1L)
+            val required = config.stopDurationMs + stopExtensionMs(config.stopDurationSeconds, shallow)
             if (phase == DiveStopPhase.Holding && dive.phase == DiveStopPhase.Holding && continuous &&
                 !decompressionRequired && !state.stopDecompressionPaused) {
-                progress = (progress + dt).coerceAtMost(config.stopDurationSeconds * 1000L)
+                progress = (progress + dt).coerceAtMost(required)
             }
-            if (progress >= config.stopDurationSeconds * 1000L && !decompressionRequired) {
+            if (progress >= required && !decompressionRequired) {
                 phase = DiveStopPhase.Complete
                 alert = DiveStopAlert.Completed
                 shallowestAfterStop = depthMeters
@@ -358,23 +421,34 @@ object DiveProfileTracker {
             samples = samples + DiveSample(elapsed, depthMeters, state.active != null && !continuous)
         }
         dive = dive.copy(elapsedMs = elapsed, maxDepthMeters = maxDepth, samples = samples, phase = phase,
-            stopElapsedMs = progress, stopStarted = started, surfaceElapsedMs = surfaceMs,
+            stopElapsedMs = progress, stopStarted = started, stopShallowMs = shallow, surfaceElapsedMs = surfaceMs,
             shallowestAfterStopMeters = shallowestAfterStop, continuation = continuation,
             profileIncomplete = dive.profileIncomplete || (state.active != null && !continuous))
-        if (state.active == null || (dive.phase == DiveStopPhase.Armed && state.active.phase == DiveStopPhase.Complete))
-            next = next.copy(stopPresentation = DiveStopPresentation.Expanded)
-        if (alert != null) next = next.copy(alertSequence = next.alertSequence + 1, lastAlert = alert,
-            stopPresentation = DiveStopPresentation.Expanded)
-        next = next.copy(active = dive, returningFromDeep = started && phase != DiveStopPhase.Complete &&
-            compareStopDepth(depthMeters, target) > 0 &&
-            (compareStopDepth(depthMeters, target + 0.5) > 0 || (continuous && state.returningFromDeep)))
+        // The reading, the stop's alert and both return latches go into one copy, as this runs for every reading.
+        // The shallow latch is set at the too-shallow limit and lasts until the depth readout shows the target
+        // again (the step the banner's shades use). A break in the readings ends neither latch: only a depth does.
+        val stopRunning = started && phase != DiveStopPhase.Complete
+        val next = state.copy(depthMeters = depthMeters, sensorAvailable = true, surfaceConfirmedBeforeLoss = false,
+            lastSampleMs = nowMs, verticalMetersPerMinute = rate, rateWindow = rateWindow,
+            stopDecompressionPaused = decompressionRequired, depthLossStartedMs = null, active = dive,
+            stopPresentation = if (alert != null || state.active == null ||
+                (phase == DiveStopPhase.Armed && state.active.phase == DiveStopPhase.Complete))
+                DiveStopPresentation.Expanded else state.stopPresentation,
+            alertSequence = if (alert != null) state.alertSequence + 1 else state.alertSequence,
+            lastAlert = alert ?: state.lastAlert,
+            returningFromDeep = stopRunning && compareStopDepth(depthMeters, target) > 0 &&
+                (compareStopDepth(depthMeters, target + 0.5) > 0 || state.returningFromDeep),
+            returningFromShallow = stopRunning && (target - depthMeters) * 10 >= .5 &&
+                (phase == DiveStopPhase.TooShallow || state.returningFromShallow),
+            lastMotion = keptMotion(state, continuous))
         return if (surfaced && surfaceMs >= SURFACE_CONFIRM_MS) finishAtSurface(next) else next
     }
 
     /** Never credit unobserved time. A previously completed stop stays completed across restarts. */
     fun restored(state: DiveProfileState): DiveProfileState = state.copy(
         sensorAvailable = false, surfaceConfirmedBeforeLoss = false, depthMeters = null, verticalMetersPerMinute = null, lastSampleMs = null,
-        rateWindow = emptyList(), lastAlert = null, returningFromDeep = false, depthLossStartedMs = null,
+        rateWindow = emptyList(), lastAlert = null, returningFromDeep = false, returningFromShallow = false, depthLossStartedMs = null,
+        lastMotion = StopMotion.Measuring,
         decompression = DecompressionTracker.restored(state.decompression),
         stopDecompressionPaused = state.stopDecompressionPaused || (state.active != null &&
             state.decompression.tissues.size == 16 &&
@@ -382,14 +456,6 @@ object DiveProfileTracker {
         active = state.active?.copy(profileIncomplete = true, surfaceElapsedMs = 0,
             stopElapsedMs = if (state.active.phase == DiveStopPhase.Complete) state.active.stopElapsedMs else 0),
     )
-
-    fun movementLabel(state: DiveProfileState): String = when {
-        !state.sensorAvailable -> "DEPTH UNAVAILABLE"
-        state.verticalMetersPerMinute == null -> "MEASURING DRIFT"
-        abs(state.verticalMetersPerMinute) < 0.6 -> "HOLDING DEPTH"
-        state.verticalMetersPerMinute < 0 -> "↑ RISING"
-        else -> "↓ SINKING"
-    }
 }
 
 enum class DiveSettingsField { Log, Gas, StopDuration, StopDepth, Alerts, Back }

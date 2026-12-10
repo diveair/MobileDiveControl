@@ -17,6 +17,8 @@ import java.io.File
 /** Firmware-specific native LOG path qualified against Samsung Pro Video on the connected S24. */
 internal object SamsungNativeLogPipeline {
     const val BITRATE = 100_000_000
+    /** Samsung Pro Video writes UHD 60 Log at about 120 Mbit/s (measured on the S25). */
+    const val UHD_60_BITRATE = 120_000_000
     const val READY_TIMEOUT_MS = 8_000L
     private val nativeHooksAvailable by lazy {
         runCatching {
@@ -43,14 +45,18 @@ internal object SamsungNativeLogPipeline {
     fun requireSupported(cameraId: String, size: Size, fps: Int) {
         check(isSupportedDevice()) { "Native Samsung LOG hooks are unavailable on this phone." }
         check(cameraId == "0") { "Native Samsung LOG currently supports the rear main camera only." }
-        check(fps == 30 && size in listOf(Size(1920, 1080), Size(3840, 2160))) {
-            "Native Samsung LOG requires 1080p or 4K at 30 fps."
+        check((fps == 30 || fps == 60) && size in listOf(Size(1920, 1080), Size(3840, 2160))) {
+            "Native Samsung LOG requires 1080p or 4K at 30 or 60 fps."
         }
     }
 
-    fun configureCamera(camera: CameraDevice, stabilized: Boolean) {
+    /** 100 Mbit/s for every native LOG take except UHD 60, which uses Samsung's own 120 Mbit/s. */
+    fun bitrate(width: Int, height: Int, fps: Int): Int =
+        if (width == 3840 && height == 2160 && fps == 60) UHD_60_BITRATE else BITRATE
+
+    fun configureCamera(camera: CameraDevice, stabilized: Boolean, fps: Int) {
         try {
-            SamsungCameraParameters.set(camera, "shootingmode=35;operation_mode=none;recording_dr_mode=log10;sw-vdis=$stabilized;sw-super_vdis=false;recording-fps=30;stream_type=0;")
+            SamsungCameraParameters.set(camera, "shootingmode=35;operation_mode=none;recording_dr_mode=log10;sw-vdis=$stabilized;sw-super_vdis=false;recording-fps=$fps;stream_type=0;")
         } catch (error: Exception) {
             throw IllegalStateException("Samsung native LOG camera configuration is unavailable.", error)
         }
@@ -78,13 +84,13 @@ internal object SamsungNativeLogPipeline {
         if (recording) setStreamUseCase(65536L)
     }
 
-    fun configureRequest(builder: CaptureRequest.Builder, stabilized: Boolean) {
+    fun configureRequest(builder: CaptureRequest.Builder, stabilized: Boolean, fps: Int) {
         builder.set(requestMode, 5)
         builder.set(shootingMode, 35)
         builder.set(stabilization, if (stabilized) 1.toByte() else 0.toByte())
         builder.set(superStabilization, 0.toByte())
-        builder.set(recordingMinFps, 30)
-        builder.set(recordingMaxFps, 30)
+        builder.set(recordingMinFps, fps)
+        builder.set(recordingMaxFps, fps)
         builder.set(streamType, 0)
         // Native Pro Video: FAST/FAST, OIS and Samsung VDIS on. Public camera 0 additionally
         // needs public EIS ON; private camera 56 uses public OFF. The matched-scene test

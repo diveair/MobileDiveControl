@@ -2,7 +2,7 @@
 
 Use a fresh copy for each candidate. Check a box after exercising that behavior on the candidate. For camera settings, compare the available choices, saved selection, live effect and captured output against the reference build.
 
-The twelve capture modes contain 178 control IDs. The archived S25 configuration exposed 169 as available and 9 as unavailable. Each ID was cross-checked against the current camera catalog. Capability and combination restrictions apply to each mode, lens, output format and frame rate. The camera inventory includes the names of the saved options and their order. [S25 options by control](performance/S25_CAMERA_SETTING_THERMAL_AUDIT.csv)
+The twelve capture modes contain 183 control IDs. The archived S25 configuration exposed 169 as available and 9 as unavailable. The five Video bitrate controls were added after that run and have not yet been checked on the S25. Each ID was cross-checked against the current camera catalog. Capability and combination restrictions apply to each mode, lens, output format and frame rate. The camera inventory includes the names of the saved options and their order. [S25 options by control](performance/S25_CAMERA_SETTING_THERMAL_AUDIT.csv)
 
 [Capture resolutions by device](CAMERA_CAPTURE_RESOLUTIONS.md) · [Preview path and validation](performance/S25_PREVIEW_PATH.md)
 
@@ -18,6 +18,7 @@ The twelve capture modes contain 178 control IDs. The archived S25 configuration
 - [ ] Exercise still capture, timer, thumbnail, supported file formats and output dimensions. Check orientation, timestamps, selected dive/camera metadata and simultaneous RAW plus JPEG where available.
 - [ ] Start, pause, resume, stop and finalize supported recordings. Check the clock, audio, frame count and cadence, playback timing, saved destination, cancellation and interrupted-file handling.
 - [ ] Check hardware-dependent lens, resolution, FPS, stabilization, HDR and Samsung LOG combinations. Confirm normal fallbacks and file metadata at supported settings.
+- [ ] Record each video mode at Video bitrate Auto and at an explicit value. Auto must match the reference build's codec and file bitrate, and an explicit value must reach the saved file within encoder tolerance. The choice must be refused while recording or paused and read Auto on Samsung LOG and the S24's dedicated UHD routes. A shutter press straight after a format, size or bitrate change must record with the new setting.
 - [ ] Verify Photo/Video guide overlays, the recording HUD, thermal load reduction, cooling shutdown and recovery, and the distinction between viewfinder and saved-video frame rate.
 - [ ] Exercise Track Heading and pointing recognition on the live preview. Verify front-camera mirroring, heading acquisition, tracking and reacquisition without changing camera mode.
 
@@ -78,6 +79,7 @@ Each available control has its own box below. The final section lists the nine c
 - [ ] Resolution — SD 480p, HD 720p, FHD 1920×824, FHD, UHD 4K, 8K (pro_video.resolution).
 - [ ] Capture FPS — 15fps, 24fps, 26fps, 27fps, 30fps, 60fps (pro_video.frame_rate).
 - [ ] Playback FPS (pro_video.playback_fps).
+- [ ] Video bitrate — Auto, 8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160 Mbps (pro_video.video_bitrate).
 - [ ] Aspect ratio — 16:9, 4:3, Full (pro_video.aspect_ratio).
 - [ ] Flash / Torch — Off, Torch (pro_video.flash).
 - [ ] Lens — Auto, 0.6x, 1x, 3x, front (pro_video.lens).
@@ -100,6 +102,7 @@ Each available control has its own box below. The final section lists the nine c
 - [ ] Aspect ratio (slow_motion.aspect_ratio).
 - [ ] Capture FPS (slow_motion.frame_rate).
 - [ ] Playback FPS (slow_motion.playback_fps).
+- [ ] Video bitrate — Auto, 8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160 Mbps (slow_motion.video_bitrate).
 - [ ] Audio recording (slow_motion.audio_recording).
 - [ ] Lens — Auto, 0.6x, 1x, 3x, front (slow_motion.lens).
 - [ ] Flash / Torch — Off, Torch (slow_motion.flash).
@@ -119,6 +122,7 @@ Each available control has its own box below. The final section lists the nine c
 - [ ] Lens — Auto, 0.6x, 1x, 3x, front (hyperlapse.lens).
 - [ ] EV (hyperlapse.exposure).
 - [ ] Video format — H.264, HEVC / H.265 (hyperlapse.video_format).
+- [ ] Video bitrate — Auto, 8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160 Mbps (hyperlapse.video_bitrate).
 - [ ] Recording time — ∞, 10m, 30m, 60m, 120m, 180m, 300m (hyperlapse.recording_time).
 - [ ] Speed — Night 45x, Night 15x, Auto, 5x, 10x, 15x, 30x, 60x (hyperlapse.speed).
 - [ ] Day / Night — Day, Night (hyperlapse.day_night).
@@ -132,12 +136,13 @@ Each available control has its own box below. The final section lists the nine c
 - [ ] Video size — 8K, UHD 4K, FHD, HD 720p, SD 480p, plus QHD when Super Steady and the ultrawide recorder support it (video.resolution).
 - [ ] Capture FPS — 15fps, 24fps, 26fps, 27fps, 30fps, 60fps (video.frame_rate).
 - [ ] Playback FPS (video.playback_fps).
+- [ ] Video bitrate — Auto, 8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160 Mbps (video.video_bitrate).
 - [ ] Aspect ratio — 16:9, 1:1, Full (video.aspect_ratio).
 - [ ] Lens — Auto, 0.6x, 1x, 3x, front (video.lens).
 - [ ] Flash / Torch — Off, Torch (video.flash).
 - [ ] EV (video.exposure).
 - [ ] Auto FPS — Off, 30fps, 30/60fps (video.auto_fps).
-- [ ] Video format — H.264, HEVC (video.video_format).
+- [ ] Video format — H.264 (default), HEVC (video.video_format).
 - [ ] Video stabilization — Off, Standard (video.video_stabilization).
 - [ ] HDR (video.hdr).
 - [ ] Log (video.log).
@@ -151,6 +156,7 @@ Each available control has its own box below. The final section lists the nine c
 - [ ] Aspect ratio — 16:9, 1:1, Full (portrait_video.aspect_ratio).
 - [ ] Video size — FHD, UHD 4K (portrait_video.resolution).
 - [ ] Frame rate (portrait_video.frame_rate).
+- [ ] Video bitrate — Auto, 8, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 160 Mbps (portrait_video.video_bitrate).
 - [ ] Flash / Torch — Off, Torch (portrait_video.flash).
 - [ ] EV (portrait_video.exposure).
 - [ ] Portrait Video Effects — Blur, Big circle, Colour point, Glitch (portrait_video.background_effect).

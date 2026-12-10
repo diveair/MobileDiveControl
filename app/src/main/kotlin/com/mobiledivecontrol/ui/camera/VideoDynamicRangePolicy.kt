@@ -17,8 +17,35 @@ internal object VideoDynamicRangePolicy {
                 .firstOrNull { it in supported } ?: DynamicRange.SDR
         } else DynamicRange.SDR
 
+    /**
+     * Only LOG names a bit rate of its own. Every other CameraX recording keeps the Recorder's
+     * profile-derived default (Auto, as in the legacy app) unless the diver chose an explicit
+     * Video bitrate.
+     */
     fun targetVideoBitrate(requestedMode: String): Int? =
         LOG_TARGET_VIDEO_BITRATE_BPS.takeIf { requestedMode == "LOG" }
+
+    /**
+     * An explicit request clamped into an encoder's advertised window, then narrowed to the Int
+     * the encoder APIs take. A missing bound is open (1 or Int.MAX_VALUE), and a non-positive or
+     * inverted window collapses onto its upper bound, at least 1. The result is therefore always a
+     * positive Int and the narrowing can never wrap.
+     */
+    fun clampToEncoderBps(requestedBps: Long, lowerBps: Int?, upperBps: Int?): Int {
+        val upper = (upperBps ?: Int.MAX_VALUE).coerceAtLeast(1).toLong()
+        val lower = (lowerBps ?: 1).coerceAtLeast(1).toLong().coerceAtMost(upper)
+        return requestedBps.coerceIn(lower, upper).toInt()
+    }
+
+    /** Nominal 16:9 frame of a CameraX video quality label; null when CameraX picks (HIGHEST). */
+    fun nominalVideoSize(qualityLabel: String?): Pair<Int, Int>? = when (qualityLabel) {
+        "SD 480p" -> 720 to 480
+        "HD 720p" -> 1280 to 720
+        "FHD" -> 1920 to 1080
+        "QHD" -> 2560 to 1440
+        "UHD 4K" -> 3840 to 2160
+        else -> null
+    }
 
     /** Log is an acquisition contract, not permission to silently record an 8-bit substitute. */
     @Suppress("UNUSED_PARAMETER")

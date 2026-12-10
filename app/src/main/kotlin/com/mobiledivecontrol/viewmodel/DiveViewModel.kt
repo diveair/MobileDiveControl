@@ -124,6 +124,9 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     private var windowFocused = false
     fun setSealBannerDisplayed(banner: Banner?) { displayedSeal = banner }
     fun setSealWindowFocused(focused: Boolean) { windowFocused = focused }
+    /** Development builds only: whether the camera's warning is on screen over the centre banner. */
+    private var developerWarningShown = false
+    fun setDeveloperWarningShown(shown: Boolean) { developerWarningShown = shown }
     fun interruptSurfaceTest() {
         val safety = controlCore.state.safety
         if (safety.sealMonitor.verification == Verification.Testing || safety.sealState == SealState.Vacuuming)
@@ -134,7 +137,10 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     private val controlCore = ControlCore(
         initialState = sessionStore.restoreAppState().let { restored -> restored.copy(diveProfile = restoredDiveProfile,
             camera = restored.camera.copy(capabilities = (application as? DiveControlApp)?.phoneResolutions?.let {
-                com.mobiledivecontrol.core.CameraCapabilities(enforceResolutionList = true)
+                // Known from the model alone: it must hold before the camera has reported, and if that report fails.
+                com.mobiledivecontrol.core.CameraCapabilities(enforceResolutionList = true,
+                    highSpeedManualControls = com.mobiledivecontrol.ui.camera.SamsungSlowMotionPolicy.manualControls(
+                        Build.MANUFACTURER, Build.MODEL, com.mobiledivecontrol.ui.camera.SamsungSlowMotionPolicy.MIN_FPS))
             }),
             housingStandby = housingShutdownPrefs.getBoolean("standby", false),
             airAlerts = com.mobiledivecontrol.core.AirAlertState(settings = airAlertStore.read()),
@@ -144,6 +150,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
                 vacuumReleaseDisconnectObserved = housingShutdownPrefs.getBoolean("disconnected", false))) },
         triggerSafetyStopAtSurface = false,
         displayedSealBanner = { displayedSeal.takeIf { windowFocused } },
+        developerWarningVisible = { developerWarningShown && windowFocused },
         useMetricDepth = { _depthUnitMetric.value },
     )
     private val galleryRepository = GalleryRepository(application)
@@ -401,6 +408,13 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun updateMeteredExposure(metered: com.mobiledivecontrol.core.MeteredExposure) {
         viewModelScope.launch {
+            // A stationary scene repeats the same reading twice a second. While the published
+            // state is still the core's own instance, an equal reading cannot change anything,
+            // so skip the copy and the deep compare. After surfaceWarning() has diverged the
+            // two, fall back to the unconditional resync so the advisory clears as before.
+            if (metered == controlCore.state.camera.meteredExposure &&
+                _state.value === controlCore.state
+            ) return@launch
             _state.value = controlCore.updateMeteredExposure(metered).state
         }
     }
@@ -441,7 +455,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
         val normalized = HeadingMath.normalize(degrees)
         headingStore.write(normalized)
         _targetHeading.value = normalized
-        android.util.Log.i("DiveHeading", "Tracked heading set to ${normalized.toInt()} degrees magnetic")
+        com.mobiledivecontrol.DiveLog.i("DiveHeading", "Tracked heading set to ${normalized.toInt()} degrees magnetic")
     }
 
     /**
@@ -486,7 +500,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
                     event.receivedAtEpochMs, event.receivedAtMonotonicMs,
                 )
             is HousingLinkEvent.Warning -> surfaceWarning(event.message)
-            is HousingLinkEvent.Identity -> android.util.Log.i(
+            is HousingLinkEvent.Identity -> com.mobiledivecontrol.DiveLog.i(
                 "DiveControl",
                 "Housing identity: address=${event.address} serial=${event.serial} firmware=${event.firmware}",
             )
@@ -579,7 +593,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
             }
             .getOrDefault(false)
         if (_bluetoothEnabled.value != enabled) {
-            android.util.Log.i(
+            com.mobiledivecontrol.DiveLog.i(
                 "DiveBluetooth",
                 "Phone Bluetooth radio changed to ${if (enabled) "ON" else "OFF"}",
             )
@@ -597,7 +611,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
         // input->value half of the control loop, readable live from logcat.
         val camera = outcome.state.camera
         val focusKey = camera.settingValues.keys.firstOrNull { it.endsWith(".manual_focus") }
-        android.util.Log.d(
+        com.mobiledivecontrol.DiveLog.d(
             "DiveInput",
             "byte=0x%02X focus=%s routed=%s".format(
                 payload.firstOrNull() ?: 0,
@@ -707,14 +721,14 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
         // This flow is intentionally runtime-only. Accessibility popup control is not a runtime
         // grant and must never keep a visible carousel from accepting its promised button press.
         if (_missingPermissions.value.isNotEmpty()) {
-            android.util.Log.i(
+            com.mobiledivecontrol.DiveLog.i(
                 "DiveControl",
                 "Intro retained during permission setup for button byte 0x%02X".format(payload[0]),
             )
             return true
         }
 
-        android.util.Log.i(
+        com.mobiledivecontrol.DiveLog.i(
             "DiveControl",
             "Intro dismissed by button byte 0x%02X".format(payload[0]),
         )
@@ -754,7 +768,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
         lastCoverOpen = _state.value.safety.coverOpen
         val show = _state.value.safety.sealMonitor.banner == Banner.Cap
         if (show) capPromptRaisedAtMs = System.currentTimeMillis()
-        android.util.Log.i(
+        com.mobiledivecontrol.DiveLog.i(
             "DiveControl",
             "CapPrompt decision: show=$show seal=${_state.value.safety.sealState} " +
                 "cover=${_state.value.safety.coverOpen} dismissedFlag=${_state.value.safety.checkDismissed}",
@@ -854,8 +868,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
 
     /** One explicit, finite hardware-UI exercise through the normal required-stop path. */
     fun runSafetyStopMotion() {
-        val app = getApplication<Application>()
-        if (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0 || safetyStopMotionRunning) return
+        if (!com.mobiledivecontrol.BuildConfig.ENGINEERING || safetyStopMotionRunning) return
         val baseline = controlCore.state
         if (baseline.diveProfile.active != null) return
         safetyStopMotionBaseline = baseline.diveProfile
@@ -997,7 +1010,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
     fun simulateHousingLink() {
         if (benchLinkForced) {
             benchLinkForced = false
-            android.util.Log.d("DiveControl", "simulateHousingLink: released; the real link governs again")
+            com.mobiledivecontrol.DiveLog.d("DiveControl", "simulateHousingLink: released; the real link governs again")
             emitOutcome(controlCore.advanceBle(BleSignal.Disconnect))
             return
         }
@@ -1009,14 +1022,14 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
             BleSignal.Subscribe,
             BleSignal.Ready,
         ).forEach { signal -> emitOutcome(controlCore.advanceBle(signal)) }
-        android.util.Log.d("DiveControl", "simulateHousingLink: link forced to Ready for bench testing")
+        com.mobiledivecontrol.DiveLog.d("DiveControl", "simulateHousingLink: link forced to Ready for bench testing")
     }
 
     /** Debug-panel latch: hold the simulated link up despite the real radio (see LINK button). */
     private var benchLinkForced = false
 
     fun simulateButton(event: HousingButtonEvent) {
-        android.util.Log.d("DiveControl", "simulateButton: event=$event")
+        com.mobiledivecontrol.DiveLog.d("DiveControl", "simulateButton: event=$event")
         val wireByte = when (event) {
             HousingButtonEvent.Right -> 0x10
             HousingButtonEvent.Shutter -> 0x20
@@ -1050,7 +1063,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
         // Every dispatch reaches here — up to 500 a second during a focus sweep — and the
         // interpolated string was being built even though nothing reads it in the field.
         if (android.util.Log.isLoggable("DiveControl", android.util.Log.DEBUG)) {
-            android.util.Log.d("DiveControl", "emitOutcome: mode=${outcome.state.mode} cameraMode=${outcome.state.camera.activeMode} focusedZone=${outcome.state.camera.focusedZone} settingsEditing=${outcome.state.camera.settingsEditing} sliderEditTarget=${outcome.state.camera.sliderEditTarget} notes=${outcome.notes}")
+            com.mobiledivecontrol.DiveLog.d("DiveControl", "emitOutcome: mode=${outcome.state.mode} cameraMode=${outcome.state.camera.activeMode} focusedZone=${outcome.state.camera.focusedZone} settingsEditing=${outcome.state.camera.settingsEditing} sliderEditTarget=${outcome.state.camera.sliderEditTarget} notes=${outcome.notes}")
         }
         when {
             "Camera Permission: Disabled" in outcome.notes ->
@@ -1063,7 +1076,7 @@ class DiveViewModel(application: Application) : AndroidViewModel(application) {
         housingLink?.setSensorReadsPaused(outcome.state.safety.sealState == SealState.Vacuuming)
         if (_state.value.safety.sealState != outcome.state.safety.sealState ||
             _state.value.safety.warning != outcome.state.safety.warning) {
-            android.util.Log.i("DivePump", "state=${outcome.state.safety.sealState} pressureKpa=${outcome.state.safety.barometricPressureKpa} baselineKpa=${outcome.state.safety.baselinePressureKpa} warning=${outcome.state.safety.warning} notes=${outcome.notes}")
+            com.mobiledivecontrol.DiveLog.i("DivePump", "state=${outcome.state.safety.sealState} pressureKpa=${outcome.state.safety.barometricPressureKpa} baselineKpa=${outcome.state.safety.baselinePressureKpa} warning=${outcome.state.safety.warning} notes=${outcome.notes}")
         }
         diveApp?.setPressureCapture(outcome.state.mode == AppMode.Diagnostics, com.mobiledivecontrol.core.STANDARD_SURFACE_PRESSURE_KPA)
         val previousProfile = _state.value.diveProfile

@@ -478,24 +478,24 @@ private fun GalleryPreview(galleryState: GalleryState, onCommand: (GalleryComman
         }
 
         DetailsPanel(galleryState = galleryState, modifier = Modifier.align(Alignment.CenterEnd))
-        if (item?.isVideo == true) {
-            VideoTimeline(
-                positionMs = videoPositionMs,
-                durationMs = videoDurationMs,
-                playing = galleryState.videoPlaying,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(start = 20.dp, end = 20.dp, bottom = 156.dp),
-            )
-        }
-        PreviewActionRail(
-            galleryState = galleryState,
-            item = item,
-            onCommand = onCommand,
+        // The time bar rides directly on the action rail (a fixed offset floated it mid-screen in
+        // landscape, where the screen is short).
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-        )
+        ) {
+            if (item?.isVideo == true) {
+                VideoTimeline(
+                    positionMs = videoPositionMs,
+                    durationMs = videoDurationMs,
+                    playing = galleryState.videoPlaying,
+                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                )
+            }
+            PreviewActionRail(galleryState = galleryState, item = item, onCommand = onCommand)
+        }
     }
 }
 

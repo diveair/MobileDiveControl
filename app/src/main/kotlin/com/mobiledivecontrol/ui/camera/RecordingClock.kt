@@ -26,4 +26,19 @@ object RecordingClock {
     /** Preview clock for raw 48 fps selections; frame selection is deferred to Save. */
     val reviewPlaybackSpeed: MutableState<Float> = mutableStateOf(1f)
     val reviewFinalizing: MutableState<Boolean> = mutableStateOf(false)
+    /**
+     * Main thread only. The newest recording session; it owns this clock. A detached controller
+     * that is still finishing an older session must not reset a newer session's clock.
+     */
+    internal var session = 0L
 }
+
+/**
+ * CameraX reports a recording's `VideoRecordEvent.Status` once per encoded frame (60 Hz at
+ * UHD60) while every live reader of the clock renders whole seconds, so Compose only needs a
+ * new value when the displayed second changes. The first value of a segment is still published
+ * at once: it is the "recorder started" signal the instrumentation waits for. Pause, resume and
+ * finalize write their exact millisecond values directly and are not routed through this gate.
+ */
+internal fun shouldPublishRecordingClock(publishedMs: Long, totalMs: Long): Boolean =
+    (publishedMs == 0L && totalMs > 0L) || totalMs / 1_000L != publishedMs / 1_000L

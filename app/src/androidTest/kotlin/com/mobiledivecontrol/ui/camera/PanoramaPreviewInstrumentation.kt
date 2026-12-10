@@ -5,10 +5,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.SystemClock
-import android.view.TextureView
-import android.view.View
-import android.view.ViewGroup
-import androidx.camera.view.PreviewView
 import androidx.lifecycle.ViewModelProvider
 import com.mobiledivecontrol.MainActivity
 import com.mobiledivecontrol.core.CameraCatalog
@@ -71,22 +67,12 @@ class PanoramaPreviewInstrumentation : Instrumentation() {
                 select("lens", lens)
                 select("exposure", "0.0")
                 SystemClock.sleep(3000)
-                lateinit var preview: PreviewView
-                var firstTimestamp = 0L
-                runOnMainSync {
-                    preview = descendants(activity.window.decorView).filterIsInstance<PreviewView>().first()
-                    firstTimestamp = descendants(preview).filterIsInstance<TextureView>().first()
-                        .surfaceTexture!!.timestamp
-                }
+                val framesBefore = previewFrames()
                 val before = checkNotNull(uiAutomation.takeScreenshot())
                 select("exposure", "-2.0")
                 SystemClock.sleep(2000)
                 val after = checkNotNull(uiAutomation.takeScreenshot())
-                var lastTimestamp = 0L
-                runOnMainSync {
-                    lastTimestamp = descendants(preview).filterIsInstance<TextureView>().first()
-                        .surfaceTexture!!.timestamp
-                }
+                val framesAfter = previewFrames()
                 val index = cases.length()
                 File(directory, "$index-before.png").outputStream().use { before.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 File(directory, "$index-after.png").outputStream().use { after.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -104,8 +90,8 @@ class PanoramaPreviewInstrumentation : Instrumentation() {
                 difference /= samples
                 before.recycle(); after.recycle()
                 cases.put(JSONObject().put("lens", lens).put("visibleMeanChannelDifference", difference)
-                    .put("textureTimestampAdvanceNs", lastTimestamp - firstTimestamp))
-                check(lastTimestamp > firstTimestamp) { "Underlying TextureView stalled on $lens" }
+                    .put("previewFrameAdvance", framesAfter - framesBefore))
+                check(framesAfter > framesBefore) { "Preview stalled on $lens" }
                 check(difference > 2.0) { "Full-screen image did not react to exposure on $lens: $difference" }
                 select("exposure", "0.0")
             }
@@ -130,8 +116,7 @@ class PanoramaPreviewInstrumentation : Instrumentation() {
         }
     }
 
-    private fun descendants(view: View): Sequence<View> = sequence {
-        yield(view)
-        if (view is ViewGroup) for (index in 0 until view.childCount) yieldAll(descendants(view.getChildAt(index)))
-    }
+    /** Preview frames from either presentation path; Panorama's SurfaceView has no texture timestamp. */
+    private fun previewFrames(): Long =
+        CameraPipelineTelemetry.snapshot().let { it.displayedFrameCount + it.directPreviewFrameCount }
 }

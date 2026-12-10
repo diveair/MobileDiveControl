@@ -6,6 +6,8 @@ data class RouteDecision(
     val commands: List<ControlCommand> = emptyList(),
     val modeOverride: AppMode? = null,
     val note: String? = null,
+    /** Development builds only: the press dismissed the warning drawn over the centre banner. */
+    val clearWarning: Boolean = false,
 )
 
 fun AppState.continuationOwnsOk(visibleSeal: Banner? = safety.sealMonitor.banner): Boolean {
@@ -23,6 +25,7 @@ class InputRouter {
         event: HousingButtonEvent,
         visibleSeal: Banner? = state.safety.sealMonitor.banner,
         onScreenButton: Boolean = false,
+        developerWarningVisible: Boolean = false,
     ): RouteDecision {
         if (state.housingStandby) return RouteDecision()
         if (state.controlsLocked) {
@@ -61,6 +64,9 @@ class InputRouter {
         if (event == HousingButtonEvent.Ok && state.stopExpanded && !airAlertVisible(state)) {
             return RouteDecision(commands = listOf(DiveSettingsCommand.AcknowledgeStop))
         }
+        // A development build draws the camera's warning over the centre banner, so OK dismisses
+        // it before the press reaches anything underneath. A release build never sets this.
+        if (developerWarningVisible && event == HousingButtonEvent.Ok) return RouteDecision(clearWarning = true)
         if (shutOffSelected && event == HousingButtonEvent.Ok && !airAlertVisible(state) &&
             (visibleSeal == Banner.Reached || visibleSeal == Banner.Pumping || visibleSeal == Banner.B16)) {
             return RouteDecision(commands = listOf(CameraCommand.Confirm))
@@ -108,6 +114,8 @@ class InputRouter {
      *   advances it. Once dismissed the interception stops, so a second Back is the camera's.
      * - [SealState.LeakMonitoring]: the hold is the measurement, and ending it early is a real
      *   decision with a real verdict — Back skips to whatever confidence has been earned.
+     * - A leak test's close-the-cap prompt: OK answers it, as it answers the one outside a test,
+     *   and the test keeps running. Back cancels the test there as in its other stages.
      *
      * Returns null to fall through to normal mode dispatch.
      */
@@ -146,9 +154,12 @@ class InputRouter {
             }
             Banner.B06, Banner.B07, Banner.B08, Banner.B10 ->
                 if (event == HousingButtonEvent.Ok) SafetyCommand.AcknowledgeSealBanner else null
-            Banner.Pumping, Banner.B16 ->
-                if ((event == HousingButtonEvent.Down && safety.sealState == SealState.Vacuuming) ||
-                    event == HousingButtonEvent.BackOrSafety) SafetyCommand.CancelVacuumCheck else null
+            Banner.Pumping, Banner.B16 -> when {
+                (event == HousingButtonEvent.Down && safety.sealState == SealState.Vacuuming) ||
+                    event == HousingButtonEvent.BackOrSafety -> SafetyCommand.CancelVacuumCheck
+                event == HousingButtonEvent.Ok && safety.leakTestCapPrompt -> SafetyCommand.DismissSealCheck
+                else -> null
+            }
             Banner.Reached -> if (event in setOf(HousingButtonEvent.Ok, HousingButtonEvent.Down,
                 HousingButtonEvent.BackOrSafety)) SafetyCommand.DismissSealCheck else null
             else -> if (event == HousingButtonEvent.BackOrSafety && safety.sealState == SealState.LeakMonitoring)

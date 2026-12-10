@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaCodecList
@@ -46,6 +47,8 @@ internal class HighSpeedVideoTranscoder(context: Context) {
         effectiveCaptureFps: Int,
         sourceCaptureFps: Int = effectiveCaptureFps.coerceAtLeast(120),
         playbackFps: Double,
+        /** The source's explicit Video bitrate; null keeps the capture-matched default budget. */
+        sourceVideoBitrateBps: Int? = null,
         onCompleted: (Result<File>) -> Unit,
     ) {
         check(!isBusy) { "A high-speed cadence conversion is already active" }
@@ -95,7 +98,7 @@ internal class HighSpeedVideoTranscoder(context: Context) {
                     return
                 }
                 inspectOutput(outputFile)
-                Log.i(
+                DiveLog.i(
                     TAG,
                     "Converted constrained stream: effectiveCapture=${effectiveCaptureFps}fps " +
                         "playback=${playbackFps}fps speed=$speed bytes=${outputFile.length()} " +
@@ -127,9 +130,11 @@ internal class HighSpeedVideoTranscoder(context: Context) {
                     .areSizeAndRateSupported(width, height, playbackFps)
             }.getOrDefault(false)
         }
+        val bitrate = sourceVideoBitrateBps?.let { SlowMotionRecordingPolicy.exportBitrate(it, sourceCaptureFps, playbackFps) }
+            ?: SlowMotionRecordingPolicy.bitrate(width, height, playbackFps, hevc)
         val encoder = DefaultEncoderFactory.Builder(appContext)
             .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder()
-                .setBitrate(SlowMotionRecordingPolicy.bitrate(width, height, playbackFps, hevc))
+                .setBitrate(bitrate)
                 // The final sample clock and multi-segment muxer require presentation order.
                 .setMaxBFrames(0)
                 .build())
@@ -140,12 +145,13 @@ internal class HighSpeedVideoTranscoder(context: Context) {
             .addListener(listener)
             .build()
         activeTransformer = transformer
-        Log.i(
+        DiveLog.i(
             TAG,
             "Converting ${inputFile.name}: effectiveCapture=${effectiveCaptureFps}fps " +
                 "sourceMeasured=${"%.3f".format(measuredSourceFps)}fps " +
                 "playback=${playbackRate}fps speed=$speed",
         )
+        DiveLog.i(TAG, "Export video bitrate: $bitrate bps (${if (sourceVideoBitrateBps != null) "explicit" else "route default"})")
         transformer.start(edited, outputFile.absolutePath)
     }
 
@@ -237,7 +243,7 @@ internal class HighSpeedVideoTranscoder(context: Context) {
                 } else {
                     null
                 }
-                Log.i(
+                DiveLog.i(
                     TAG,
                     "Converted stream verified: declaredFps=$declaredFps " +
                         "measuredFps=${measuredFps?.let { "%.3f".format(it) }} " +

@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -61,6 +62,16 @@ internal class PortraitLiveTracker(
     private var snapshotPixels = IntArray(0)
     private var sourceWidth = 0
     private var byteOffsets = IntArray(0)
+    // Reused model input. Single-flight `busy` guarantees the worker has finished with it before
+    // the next snapshot refills it; it is recycled on the worker after the renderer closes.
+    private var snapshotBitmap: Bitmap? = null
+    // One returned mask awaiting reuse. The preview hands a mask back only after uploading or
+    // dropping it, so a bitmap is never refilled while the GL thread may still read it.
+    private val spareMask = AtomicReference<Bitmap?>()
+
+    private fun returnMask(mask: Bitmap) {
+        if (closed || mask.isRecycled || !spareMask.compareAndSet(null, mask)) mask.recycle()
+    }
 
     @Synchronized
     fun submit(image: ImageProxy, reduceLoad: Boolean, onFailure: (Throwable) -> Unit) {
@@ -85,16 +96,15 @@ internal class PortraitLiveTracker(
                 try {
                     if (!closed) {
                         val matte = renderer.get().estimate(source, rotation)
-                        val mask = history.update(matte, faceBounds, time)
+                        val mask = history.update(matte, faceBounds, time, spareMask.getAndSet(null))
                         if (mask != null) synchronized(this) {
                             if (closed) mask.recycle() else preview.publish(
-                                PortraitPhotoPreview.Frame(mask, transform, width, height, time))
+                                PortraitPhotoPreview.Frame(mask, transform, width, height, time, ::returnMask))
                         }
                     }
                 } catch (error: Exception) {
                     if (!closed) onFailure(error)
                 } finally {
-                    source.recycle()
                     busy.set(false)
                 }
             }
@@ -123,7 +133,14 @@ internal class PortraitLiveTracker(
                 snapshotPixels[y*w+x] = (data.getInt(row + byteOffsets[x]) ushr 8) or (255 shl 24)
             }
         }
-        return Bitmap.createBitmap(snapshotPixels, w, h, Bitmap.Config.ARGB_8888)
+        // setPixels on a same-size ARGB_8888 bitmap stores exactly what createBitmap(int[]) did.
+        val bitmap = snapshotBitmap?.takeIf { it.width == w && it.height == h && !it.isRecycled }
+            ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                snapshotBitmap?.recycle()
+                snapshotBitmap = it
+            }
+        bitmap.setPixels(snapshotPixels, 0, w, 0, 0, w, h)
+        return bitmap
     }
 
     @Synchronized
@@ -131,7 +148,11 @@ internal class PortraitLiveTracker(
         if (closed) return
         closed = true
         orientation?.disable()
-        worker.execute { runCatching { renderer.get().close() } }
+        worker.execute {
+            runCatching { renderer.get().close() }
+            snapshotBitmap?.recycle()
+            spareMask.getAndSet(null)?.recycle()
+        }
         worker.shutdown()
     }
 }
@@ -142,9 +163,14 @@ internal class PortraitMaskHistory {
     private var previousWidth = 0
     private var previousFace: RectF? = null
     private var previousTime = 0L
+    private var alpha = ByteArray(0)
 
-    fun update(matte: PortraitPhotoRenderer.Matte?, face: RectF?, time: Long): Bitmap? {
-        if (matte == null) return null
+    /** [reuse] is a spare mask the caller owns; it is refilled when its size matches, else recycled. */
+    fun update(matte: PortraitPhotoRenderer.Matte?, face: RectF?, time: Long, reuse: Bitmap? = null): Bitmap? {
+        if (matte == null) {
+            reuse?.recycle()
+            return null
+        }
         val w = matte.width
         val h = matte.height
         val now = matte.confidence
@@ -154,7 +180,8 @@ internal class PortraitMaskHistory {
         val dx = if (from != null && face != null) ((face.centerX()-from.centerX())*w).roundToInt() else 0
         val dy = if (from != null && face != null) ((face.centerY()-from.centerY())*h).roundToInt() else 0
         val canAlign = old != null && abs(dx) < w/6 && abs(dy) < h/6
-        val alpha = ByteArray(now.size)
+        if (alpha.size != now.size) alpha = ByteArray(now.size)
+        val alpha = alpha
         val blend = 1f - kotlin.math.exp(-elapsed.coerceIn(1, 240) / 80f)
         for (i in now.indices) {
             var p = now[i]
@@ -173,7 +200,10 @@ internal class PortraitMaskHistory {
         previousWidth = w
         previousFace = face
         previousTime = time
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8).apply {
+        // Every byte of the mask is rewritten, so a reused bitmap carries nothing from before.
+        val mask = reuse?.takeIf { it.width == w && it.height == h && !it.isRecycled }
+            ?: Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8).also { reuse?.recycle() }
+        return mask.apply {
             copyPixelsFromBuffer(ByteBuffer.wrap(alpha))
         }
     }

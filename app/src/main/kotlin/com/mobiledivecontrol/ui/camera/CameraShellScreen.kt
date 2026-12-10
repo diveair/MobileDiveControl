@@ -66,6 +66,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,9 +81,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.Layout
@@ -107,6 +108,7 @@ import com.mobiledivecontrol.core.CameraModeProfile
 import com.mobiledivecontrol.core.CameraSettingKind
 import com.mobiledivecontrol.core.CameraSettingSpec
 import com.mobiledivecontrol.core.CameraState
+import com.mobiledivecontrol.core.MeteredExposure
 import com.mobiledivecontrol.core.idleScreenDimEnabled
 import com.mobiledivecontrol.core.CameraUiZone
 import com.mobiledivecontrol.core.FocusCurveMode
@@ -143,7 +145,6 @@ fun CameraShellScreen(
     safetyStopActive: Boolean = false,
     vacuumMenuAvailable: Boolean = false,
     cameraPermissionGranted: Boolean = false,
-    locationPrerequisitesReady: Boolean = false,
     lifecycleOwner: androidx.lifecycle.LifecycleOwner? = null,
     effects: List<PlatformEffect> = emptyList(),
     onEffectsConsumed: () -> Unit = {},
@@ -153,9 +154,10 @@ fun CameraShellScreen(
     onPointingGesture: ((PointingGesture) -> Unit)? = null,
     onCameraCommand: (CameraCommand) -> Unit = {},
     compassReadings: StateFlow<CompassReading>,
-    warningMessage: String? = null,
     modifier: Modifier = Modifier,
     readCameraState: (() -> CameraState)? = null,
+    /** The full live camera state for the preview host; [cameraState] may carry a cleared metered readout. */
+    liveCameraState: State<CameraState>? = null,
 ) {
     val menuBounds = com.mobiledivecontrol.ui.LocalCameraMenuBounds.current
     val settings = CameraCatalog.settingsFor(cameraState.activeMode, cameraState.deviceVariant)
@@ -169,12 +171,12 @@ fun CameraShellScreen(
                 lifecycleOwner = lifecycleOwner,
                 cameraState = cameraState,
                 safetyState = safetyState,
-                locationPrerequisitesReady = locationPrerequisitesReady,
                 effects = effects,
                 onEffectsConsumed = onEffectsConsumed,
                 onDetectedLenses = onDetectedLenses,
                 onCapabilities = onCapabilities,
                 readCameraState = readCameraState,
+                liveCameraState = liveCameraState,
                 onMeteredExposure = onMeteredExposure,
                 onPointingGesture = onPointingGesture,
                 onCameraCommand = onCameraCommand,
@@ -244,17 +246,9 @@ fun CameraShellScreen(
         // Center: zoom overlay (fades after 1.4s)
         ZoomOverlay(
             zoomFactor = cameraState.zoomFactor,
+            mode = cameraState.activeMode,
             modifier = Modifier.align(Alignment.Center),
         )
-
-        if (!warningMessage.isNullOrBlank()) {
-            CameraFailureBanner(
-                message = warningMessage,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 82.dp),
-            )
-        }
 
         CameraStressVisualStatus.current.value?.let { stress ->
             Column(
@@ -361,18 +355,6 @@ fun CameraShellScreen(
     }
 }
 
-@Composable
-private fun CameraFailureBanner(
-    message: String,
-    modifier: Modifier = Modifier,
-) {
-    MessageBanner(DiveColors.Warning.copy(alpha = 0.9f), modifier,
-        border = androidx.compose.foundation.BorderStroke(1.dp, DiveColors.DeepBlack.copy(alpha = 0.65f))) {
-        Text(message, color = DiveColors.TextPrimary, style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))
-    }
-}
-
 /**
  * Compact strip of mode parameter badges along the bottom edge.
  * Shows key settings for the current mode at a glance.
@@ -386,6 +368,7 @@ private fun ModeParametersStrip(
 
     // Show up to 6 key settings as compact badges
     val displaySettings = settings.take(6)
+    val metered = liveMeteredExposure(cameraState)
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -398,7 +381,7 @@ private fun ModeParametersStrip(
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         displaySettings.forEach { spec ->
-            val value = displaySettingValue(cameraState, spec, CameraCatalog.currentValue(cameraState, spec))
+            val value = displaySettingValue(cameraState, spec, CameraCatalog.currentValue(cameraState, spec), metered)
             ParameterBadge(label = spec.label, value = value)
         }
     }
@@ -695,86 +678,25 @@ private fun ModeGuideOverlay(
             if (CameraCatalog.currentValue(cameraState, blur) != "On") return
             FoodFocusGuideOverlay(modifier = modifier)
         }
-        CameraModeId.ExpertRaw -> {
-            val skyGuide = settings.firstOrNull { it.id == "expert.sky_guide" }
-                ?.let { CameraCatalog.currentValue(cameraState, it) == "On" }
-                ?: false
-            ExpertRawGuideOverlay(
-                skyGuideEnabled = skyGuide,
-                modifier = modifier,
-            )
-        }
-        CameraModeId.Pro -> ExpertRawGuideOverlay(
-            skyGuideEnabled = false,
-            modifier = modifier,
-        )
+        CameraModeId.ExpertRaw, CameraModeId.Pro -> ExpertRawGuideOverlay(modifier = modifier)
         else -> Unit
     }
 }
 
 @Composable
 private fun ExpertRawGuideOverlay(
-    skyGuideEnabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val active by ExpertRawCaptureState.active
     val progress by ExpertRawCaptureState.progress
     val message by ExpertRawCaptureState.message
-    val azimuth by ExpertRawCaptureState.skyAzimuthDegrees
-    val altitude by ExpertRawCaptureState.skyAltitudeDegrees
-    val latitude by ExpertRawCaptureState.observerLatitudeDegrees
-    val longitude by ExpertRawCaptureState.observerLongitudeDegrees
-    val projection = remember(latitude, longitude, azimuth, altitude, System.currentTimeMillis() / 60_000L) {
-        if (skyGuideEnabled && latitude != null && longitude != null) {
-            SkyGuideAstronomy.project(
-                epochMillis = System.currentTimeMillis(),
-                latitudeDegrees = latitude!!,
-                longitudeDegrees = longitude!!,
-                cameraAzimuthDegrees = azimuth.toDouble(),
-                cameraAltitudeDegrees = altitude.toDouble(),
-            )
-        } else {
-            SkyGuideProjection(emptyList(), emptyList())
-        }
-    }
     Box(modifier = modifier) {
-        if (skyGuideEnabled) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(end = 180.dp),
-            ) {
-                val guideColour = Color(0xFFD7ECFF)
-                projection.segments.forEach { segment ->
-                    drawLine(
-                        color = guideColour.copy(alpha = 0.72f),
-                        start = Offset(segment.from.x * size.width, segment.from.y * size.height),
-                        end = Offset(segment.to.x * size.width, segment.to.y * size.height),
-                        strokeWidth = 1.2.dp.toPx(),
-                    )
-                }
-                projection.points.forEach { point ->
-                    val centre = Offset(point.x * size.width, point.y * size.height)
-                    drawCircle(guideColour, radius = 2.6.dp.toPx(), center = centre)
-                    drawContext.canvas.nativeCanvas.drawText(
-                        point.star,
-                        centre.x + 5.dp.toPx(),
-                        centre.y - 4.dp.toPx(),
-                        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                            color = android.graphics.Color.WHITE
-                            alpha = 210
-                            textSize = 10.dp.toPx()
-                        },
-                    )
-                }
-            }
-        }
         if (active || message.isNotBlank()) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = if (skyGuideEnabled) 112.dp else 72.dp)
+                    .padding(top = 72.dp)
                     .width(280.dp)
                     .background(DiveColors.DeepBlack.copy(alpha = 0.82f), RoundedCornerShape(14.dp))
                     .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -930,16 +852,7 @@ private fun PanoramaGuideOverlay(
                     val frameRight = previewCenter.x + nativeFrameWidth / 2f
                     drawLine(white, Offset(frameLeft, top), Offset(frameLeft, top + groupHeight), borderWidth)
                     drawLine(white, Offset(frameRight, top), Offset(frameRight, top + groupHeight), borderWidth)
-                    drawPanoramaChevron(
-                        Offset((left + frameLeft) / 2f - arrowSwing.dp.toPx(), previewCenter.y),
-                        PanoramaCorrection.Left,
-                        white,
-                    )
-                    drawPanoramaChevron(
-                        Offset((frameRight + left + groupWidth) / 2f + arrowSwing.dp.toPx(), previewCenter.y),
-                        PanoramaCorrection.Right,
-                        white,
-                    )
+                    // The two swinging idle chevrons are drawn by the layer below, on top of this.
                 } else {
                     val groupWidth = if (awaitingDirection) {
                         248.dp.toPx()
@@ -1099,6 +1012,29 @@ private fun PanoramaGuideOverlay(
                     }
                 }
             }
+            // Only this small layer reads arrowSwing, so the infinite animation re-records the two
+            // idle chevrons instead of the full guide with its thumbnails. Same Box size, centre
+            // and draw order as when they were the last strokes of the idle guide above.
+            Canvas(modifier = Modifier.fillMaxSize().graphicsLayer()) {
+                if (!active && !finalizing) {
+                    val previewCenter = center
+                    val nativeFrameWidth = nativeFrameWidthDp.toPx()
+                    val groupWidth = idlePreviewWidth.toPx()
+                    val left = previewCenter.x - groupWidth / 2f
+                    val frameLeft = previewCenter.x - nativeFrameWidth / 2f
+                    val frameRight = previewCenter.x + nativeFrameWidth / 2f
+                    drawPanoramaChevron(
+                        Offset((left + frameLeft) / 2f - arrowSwing.dp.toPx(), previewCenter.y),
+                        PanoramaCorrection.Left,
+                        Color.White,
+                    )
+                    drawPanoramaChevron(
+                        Offset((frameRight + left + groupWidth) / 2f + arrowSwing.dp.toPx(), previewCenter.y),
+                        PanoramaCorrection.Right,
+                        Color.White,
+                    )
+                }
+            }
 
             val guidanceText = when {
                 finalizing -> ""
@@ -1221,6 +1157,7 @@ private fun ProOptionsPanel(
 ) {
     val settings = CameraCatalog.optionsMenuSettings(cameraState)
     if (settings.isEmpty()) return
+    val metered = liveMeteredExposure(cameraState)
     val listState = rememberLazyListState()
     LaunchedEffect(cameraState.optionsMenuCursor, settings.size) {
         listState.animateScrollToItem(cameraState.optionsMenuCursor.coerceIn(0, settings.lastIndex))
@@ -1258,7 +1195,7 @@ private fun ProOptionsPanel(
                 val rawValue = CameraCatalog.currentValue(cameraState, spec)
                 BottomEditCard(
                     title = spec.label,
-                    value = displaySettingValue(cameraState, spec, rawValue),
+                    value = displaySettingValue(cameraState, spec, rawValue, metered),
                     selected = selected,
                     onClick = { onCommand(CameraCommand.SelectOptionsItem(index)) },
                     modifier = Modifier.fillMaxWidth(),
@@ -1284,7 +1221,7 @@ private fun ProOptionsPanel(
                             currentValue = rawValue,
                             options = spec.options,
                             displayTransform = { option ->
-                                displaySettingValue(cameraState, spec, option)
+                                displaySettingValue(cameraState, spec, option, metered)
                             },
                         )
                         else -> SliderMeterAdjuster(spec = spec, value = rawValue)
@@ -1532,7 +1469,9 @@ private fun RightModeRail(
                         .padding(horizontal = 10.dp, vertical = if (selected) 10.dp else 8.dp),
                 ) {
                     Text(
-                        text = if (indexed.index == CameraCatalog.IDLE_DIM_RAIL_INDEX)
+                        text = if (indexed.index == CameraCatalog.SCREEN_BRIGHTNESS_RAIL_INDEX)
+                            "${entry.label} · ${CameraCatalog.screenBrightnessValue(cameraState)}"
+                        else if (indexed.index == CameraCatalog.IDLE_DIM_RAIL_INDEX)
                             "${entry.label} · ${if (cameraState.idleScreenDimEnabled) "1 min" else "Off"}"
                         else entry.label,
                         color = if (indexed.index == CameraCatalog.VACUUM_RAIL_INDEX) Color.Yellow
@@ -1564,11 +1503,12 @@ private fun BottomSettingsTrayLegacy(
             .border(1.5.dp, DiveColors.SurfaceBorder.copy(alpha = 0.8f), RoundedCornerShape(20.dp))
             .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
+        val metered = liveMeteredExposure(cameraState)
         if (cameraState.settingsEditing) {
             val spec = cameraState.selectedSetting
             if (spec != null) {
                 val rawValue = CameraCatalog.currentValue(cameraState, spec)
-                val value = displaySettingValue(cameraState, spec, rawValue)
+                val value = displaySettingValue(cameraState, spec, rawValue, metered)
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -1721,7 +1661,7 @@ private fun BottomSettingsTrayLegacy(
                                 )
                             }
                             is BottomBarItem.Setting -> {
-                                val value = displaySettingValue(cameraState, item.spec, CameraCatalog.currentValue(cameraState, item.spec))
+                                val value = displaySettingValue(cameraState, item.spec, CameraCatalog.currentValue(cameraState, item.spec), metered)
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = item.spec.label,
@@ -1768,15 +1708,16 @@ private fun BottomSettingsTray(
             )
             .padding(horizontal = 10.dp, vertical = 7.dp),
     ) {
+        val metered = liveMeteredExposure(cameraState)
         if (cameraState.settingsEditing) {
             val spec = cameraState.selectedSetting
             if (spec != null) {
                 val rawValue = CameraCatalog.currentValue(cameraState, spec)
-                val value = displaySettingValue(cameraState, spec, rawValue)
+                val value = displaySettingValue(cameraState, spec, rawValue, metered)
                 val sensitivity = cameraState.sliderSensitivities[spec.id] ?: SliderSensitivity.DEFAULT
                 val focusAssistSpec = focusAssistSpec(cameraState, spec)
                 val focusAssistValue = focusAssistSpec?.let { assistSpec ->
-                    displaySettingValue(cameraState, assistSpec, CameraCatalog.currentValue(cameraState, assistSpec))
+                    displaySettingValue(cameraState, assistSpec, CameraCatalog.currentValue(cameraState, assistSpec), metered)
                 }
                 val focusCurveSpec = focusCurveSpec(cameraState, spec)
                 val focusCurveValue = focusCurveSpec?.let { curveSpec ->
@@ -2123,7 +2064,7 @@ private fun BottomBarChip(
     }
     val icon = bottomBarIcon(item)
     val label = bottomBarLabel(item)
-    val value = valueOverride ?: bottomBarValue(item, cameraState)
+    val value = valueOverride ?: bottomBarValue(item, cameraState, liveMeteredExposure(cameraState))
     val compactDirectExposure = compact &&
         (item as? BottomBarItem.Setting)?.spec?.id in compactExposureSettingIds
     val compactValueOnly = compact &&
@@ -2295,7 +2236,7 @@ private fun bottomBarLabel(item: BottomBarItem): String? = when (item) {
     is BottomBarItem.Setting -> if (item.spec.id in compactExposureSettingIds) "EV" else null
 }
 
-private fun bottomBarValue(item: BottomBarItem, cameraState: CameraState): String? = when (item) {
+private fun bottomBarValue(item: BottomBarItem, cameraState: CameraState, metered: MeteredExposure?): String? = when (item) {
     is BottomBarItem.ModesButton -> cameraState.activeMode.label
     is BottomBarItem.GalleryShortcut -> null
     is BottomBarItem.LensShortcut -> formatLensValue(item.value)
@@ -2318,7 +2259,7 @@ private fun bottomBarValue(item: BottomBarItem, cameraState: CameraState): Strin
             item.spec.id.endsWith(".background_effect") && value in setOf("Color point", "Colour point") -> "Colour"
             item.spec.id.endsWith(".background_effect") && value == "High-key mono" -> "High-key"
             item.spec.id.endsWith(".background_effect") && value == "Low-key mono" -> "Low-key"
-            else -> displaySettingValue(cameraState, item.spec, value)
+            else -> displaySettingValue(cameraState, item.spec, value, metered)
         }
     }
 }
@@ -2512,7 +2453,17 @@ private fun CompositionGuideTypeIcon(
     }
 }
 
-private fun displaySettingValue(cameraState: CameraState?, spec: CameraSettingSpec, value: String): String {
+/**
+ * @param metered the live readout for the Auto chips. Passed explicitly because the HUD renders a
+ *   state whose own [CameraState.meteredExposure] is cleared (see [LocalMeteredExposure]); null
+ *   where no reading applies, as in the plain option lists.
+ */
+private fun displaySettingValue(
+    cameraState: CameraState?,
+    spec: CameraSettingSpec,
+    value: String,
+    metered: MeteredExposure?,
+): String {
     val logCalibration = cameraState?.takeIf {
         it.activeMode == CameraModeId.ProVideo &&
         cameraState.settingValues["pro_video.log"] == "On" &&
@@ -2526,6 +2477,8 @@ private fun displaySettingValue(cameraState: CameraState?, spec: CameraSettingSp
     val protectedLogExposure = logCalibration != null
     return when {
         spec.id.endsWith(".lens") -> formatLensValue(value)
+        // Stored as bare whole Mbit/s; Auto reads as Auto.
+        spec.id.endsWith(".video_bitrate") -> CameraCatalog.videoBitrateMbps(value)?.let { "$it Mbps" } ?: value
         spec.id.endsWith(".manual_focus") -> formatFocusValue(cameraState, spec, value)
         spec.id.endsWith(".focus_peaking") -> if (focusLensValue(cameraState, spec) == "0.6x") "Off" else if (value == "On") "On" else "Off"
         // The native Auto readouts: while a scale sits on Auto, the stock chips print what the
@@ -2534,9 +2487,9 @@ private fun displaySettingValue(cameraState: CameraState?, spec: CameraSettingSp
         // legible where the native UI uses a lit Auto button instead. Value-slot text only; the
         // option lists (cameraState == null) still read plain "Auto".
         value == "Auto" && spec.id.endsWith(".iso") ->
-            cameraState?.meteredExposure?.iso?.let { "A $it" } ?: value
+            metered?.iso?.let { "A $it" } ?: value
         value == "Auto" && spec.id.endsWith(".shutter_speed") ->
-            cameraState?.meteredExposure?.shutterNs
+            metered?.shutterNs
                 ?.let { CameraCatalog.nearestShutterOption(it, spec.options) }
                 ?.let { "A $it" } ?: value
         CameraCatalog.isWhiteBalanceAuto(value) && spec.id.endsWith(".white_balance") -> {
@@ -2547,11 +2500,11 @@ private fun displaySettingValue(cameraState: CameraState?, spec: CameraSettingSp
                 underwaterMode -> "AU"
                 else -> "AC"
             }
-            cameraState?.meteredExposure?.wbKelvin
+            metered?.wbKelvin
                 ?.let { CameraCatalog.nearestWhiteBalanceOption(it, spec.options) }
                 ?.let { kelvin ->
                     if (!underwaterMode) "$shortMode $kelvin" else {
-                        val tint = cameraState.meteredExposure.wbTintDuv
+                        val tint = metered?.wbTintDuv
                         if (tint == null) "$shortMode $kelvin" else {
                             "$shortMode $kelvin ${java.lang.String.format(java.util.Locale.US, "%+.3f", tint)}"
                         }
@@ -2567,12 +2520,12 @@ private fun displaySettingValue(cameraState: CameraState?, spec: CameraSettingSp
         // authority, so the field turns into a read-only meter of the measured deviation —
         // or an em dash when the vendor meter tag is absent, never a dial that pretends to work.
         cameraState != null && protectedLogExposure && CameraCatalog.evMeterLocked(cameraState, spec) ->
-            cameraState.meteredExposure.evTenths
+            metered?.evTenths
                 ?.let { SamsungLogProfile.protectedManualMeterTenths(it, logCalibration) }
                 ?.let { "L ${CameraCatalog.evLabel(it.coerceIn(-20, 20))}" } ?: "L —"
         cameraState != null && protectedLogExposure -> "L $value"
         cameraState != null && CameraCatalog.evMeterLocked(cameraState, spec) ->
-            cameraState.meteredExposure.evTenths
+            metered?.evTenths
                 ?.let { "M ${CameraCatalog.evLabel(it.coerceIn(-20, 20))}" } ?: "—"
         else -> value
     }
@@ -2690,7 +2643,7 @@ private fun VerticalSliderMeter(
             ) {
                 for (i in visibleRange.reversed()) {
                     val opt = options[i]
-                    val displayOpt = displaySettingValue(null, spec, opt)
+                    val displayOpt = displaySettingValue(null, spec, opt, metered = null)
                     val selected = i == currentIndex
                     Text(
                         text = displayOpt,
@@ -2789,7 +2742,7 @@ private fun SliderMeterAdjuster(
             ) {
                 spec.options.forEachIndexed { optIndex, opt ->
                     Text(
-                        text = displaySettingValue(null, spec, opt),
+                        text = displaySettingValue(null, spec, opt, metered = null),
                         color = if (optIndex == index) DiveColors.DiveCyan else DiveColors.TextMuted,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = if (optIndex == index) FontWeight.Bold else FontWeight.Normal,
@@ -3260,18 +3213,20 @@ internal fun LoopingVideo(
 @Composable
 private fun ZoomOverlay(
     zoomFactor: Double,
+    mode: CameraModeId,
     modifier: Modifier = Modifier,
 ) {
     var showZoom by remember { mutableStateOf(false) }
-    var lastZoom by remember { mutableStateOf(1.0) }
+    // The ratio a launch or a mode opens its lens at is not a zoom change to announce.
+    var lastZoom by remember(mode) { mutableStateOf(zoomFactor) }
 
     LaunchedEffect(zoomFactor) {
         if (zoomFactor != lastZoom) {
             lastZoom = zoomFactor
             showZoom = true
             delay(1400)
-            showZoom = false
         }
+        showZoom = false
     }
 
     AnimatedVisibility(visible = showZoom, enter = fadeIn(), exit = fadeOut(), modifier = modifier) {

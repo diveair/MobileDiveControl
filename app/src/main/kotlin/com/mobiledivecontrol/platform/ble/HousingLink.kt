@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.platform.ble
 
+import com.mobiledivecontrol.DiveLog
 import android.content.Context
 import android.util.Log
 import com.mobiledivecontrol.core.BleConnectionMachine
@@ -195,7 +196,7 @@ class HousingLink(
     fun setStandby(enabled: Boolean) {
         if (standby == enabled) return
         standby = enabled
-        Log.i(TAG, if (enabled) "Housing standby entered" else "Housing standby ended")
+        DiveLog.i(TAG, if (enabled) "Housing standby entered" else "Housing standby ended")
         session?.let { active ->
             active.sensors.setReadsEnabled(!enabled)
             active.transport.setStandby(enabled)
@@ -348,7 +349,7 @@ class HousingLink(
 
         val tracePump = command is HousingCommand.SetVacuumMotor || command is HousingCommand.SetSolenoidValve
         val writeStartedMs = pressureMonotonicMs()
-        if (tracePump) Log.i("DivePump", "Sending $command")
+        if (tracePump) DiveLog.i("DivePump", "Sending $command")
         val succeeded = runCatching {
             writeLock.withLock {
                 val startsPump = command == HousingCommand.SetVacuumMotor(true) ||
@@ -365,7 +366,7 @@ class HousingLink(
             false
         }
 
-        if (tracePump) Log.i("DivePump", "$command success=$succeeded elapsedMs=${pressureMonotonicMs() - writeStartedMs}")
+        if (tracePump) DiveLog.i("DivePump", "$command success=$succeeded elapsedMs=${pressureMonotonicMs() - writeStartedMs}")
         if (succeeded && command is HousingCommand.SetVacuumMotor) {
             if (command.enabled) armMotorWatchdog() else disarmMotorWatchdog()
         }
@@ -577,7 +578,7 @@ class HousingLink(
                 try {
                     val cause = current.ended.await()
                     // Publish the radio event before waiting for an outstanding sensor read to unwind.
-                    Log.i(TAG, "Housing link ended: $cause")
+                    DiveLog.i(TAG, "Housing link ended: $cause")
                     emit(HousingLinkEvent.Ble(BleSignal.Disconnect))
                 } finally {
                     sensorJob.cancelAndJoin()
@@ -709,18 +710,18 @@ class HousingLink(
      * summary above the legitimate CONNECTING TO HOUSING banner immediately before Ready.
      */
     private fun reportDiscovery(transport: HousingTransport, services: Set<String>) {
-        Log.i(
+        DiveLog.i(
             TAG,
             "GATT discovery: ${services.size} services, " +
                 "${transport.availableCharacteristics.size} housing characteristics resolved",
         )
-        transport.discoveryReport.forEach { line -> Log.i(TAG, "GATT  $line") }
+        transport.discoveryReport.forEach { line -> DiveLog.i(TAG, "GATT  $line") }
     }
 
     private fun reportUnavailableFeatures(available: Set<HousingCharacteristic>) {
         val missing = HousingCharacteristic.entries.filter { it !in available }
         if (missing.isEmpty()) return
-        Log.i(TAG, "Housing lacks: ${missing.joinToString { it.label }}")
+        DiveLog.i(TAG, "Housing lacks: ${missing.joinToString { it.label }}")
         emit(
             HousingLinkEvent.Warning(
                 "Housing does not expose: ${missing.joinToString { it.label }}. " +

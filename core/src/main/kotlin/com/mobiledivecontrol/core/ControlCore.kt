@@ -15,6 +15,8 @@ class ControlCore(
     private val monotonicMs: () -> Long = ::pressureMonotonicMs,
     val triggerSafetyStopAtSurface: Boolean = false,
     private val displayedSealBanner: (AppState) -> HousingSealTransitions.Banner? = { it.safety.sealMonitor.banner },
+    /** Development builds only: the camera's warning is on screen over the centre banner. */
+    private val developerWarningVisible: () -> Boolean = { false },
     private val useMetricDepth: () -> Boolean = { true },
 ) {
     var state: AppState = if (triggerSafetyStopAtSurface) initialState else initialState.copy(
@@ -202,7 +204,8 @@ class ControlCore(
             ),
         )
 
-        val decision = inputRouter.route(baseState, accepted.event, displayedSealBanner(baseState), onScreenButton)
+        val decision = inputRouter.route(baseState, accepted.event, displayedSealBanner(baseState), onScreenButton,
+            developerWarningVisible())
         decision.commands.forEach { diagnostics.recordCommand(receivedAt, it, baseState.mode) }
         val reduction = when {
             onScreenButton && !baseState.housing.inputEnabled &&
@@ -221,6 +224,7 @@ class ControlCore(
             val changedVacuumSelection = baseState.vacuumMenuAvailable &&
                 baseState.camera.vacuumEntrySelected != reduction.state.camera.vacuumEntrySelected
             if (dismissed || changedVacuumSelection || (!baseState.housingStandby && reduction.state.housingStandby) ||
+                decision.clearWarning ||
                 decision.commands.singleOrNull() == DiveSettingsCommand.AcknowledgeStop ||
                 decision.commands.singleOrNull() == DiveSettingsCommand.ConfirmContinuationReserve ||
                 decision.commands.singleOrNull() == SafetyCommand.ConfirmReleaseAnswer ||

@@ -427,8 +427,21 @@ class SafetyStateMachine(
         // the app was away. Silent re-adoption here would hide a real degradation event — the
         // diver left a proven seal and came back to a weaker one, and that is a verdict, not a
         // fresh start.
+        // Owner decision (3 Dec 2026): a reading that still clears the established-vacuum bar above
+        // is a vacuum that is present but unverified, never a failure. A long absence (a day of
+        // temperature swing and normal seal permeation) drifts the absolute reading past the reboot
+        // tolerance while the housing still holds. It restarts as a fresh leak test (never Passed),
+        // and the warning says how far it weakened. Readings near ambient never reach this branch.
+        // A fast loss (shorter absence) or any reading underwater stays a seal failure.
         if (state.verifiedVacuumKpa != null) {
-            return restartSealFailed(state, timestampMs)
+            val recordMs = state.verifiedVacuumRecordedAtEpochMs ?: state.verifiedVacuumStartedAtEpochMs
+            val longAbsence = recordMs != null && recordMs in 1 until timestampMs &&
+                timestampMs - recordMs >= REVERIFY_AFTER_ABSENCE_MS
+            val atSurface = water?.let { pressureDepthMeters(it)?.let { d -> d <= thresholds.surfaceMaxDepthM } } ?: true
+            if (!longAbsence || !atSurface) return restartSealFailed(state, timestampMs)
+        }
+        val weakerWarning = state.verifiedVacuumKpa?.let { record ->
+            "Vacuum weaker than when last verified (%+.1f kPa). Repeat leak test.".format(kpa - record)
         }
 
         // A matching pre-disconnect reading identifies a previously observed hold. It can
@@ -452,9 +465,10 @@ class SafetyStateMachine(
                 verifiedVacuumKpa = null,
                 verifiedVacuumConfidence = null,
                 verifiedVacuumStartedAtEpochMs = null,
-                warning = null,
+                verifiedVacuumRecordedAtEpochMs = null,
+                warning = weakerWarning,
             ),
-            note = message,
+            note = weakerWarning ?: message,
         )
     }
 
@@ -1119,7 +1133,7 @@ class SafetyStateMachine(
         )
         return sealFailed(
             cleared,
-            "Vacuum lost while the app was closed. Last verified $ago ago.",
+            "Vacuum lost since it was last verified $ago ago.",
         )
     }
 
@@ -1197,3 +1211,6 @@ class SafetyStateMachine(
         const val AMBIENT_CAPTURE_DISAGREEMENT_KPA = 5.0
     }
 }
+
+/** A long absence (temperature swing, seal permeation) legitimately drifts a held vacuum. */
+private const val REVERIFY_AFTER_ABSENCE_MS = 6L * 60L * 60L * 1000L

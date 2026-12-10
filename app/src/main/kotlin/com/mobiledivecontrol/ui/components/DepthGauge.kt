@@ -34,6 +34,7 @@ import com.mobiledivecontrol.core.DecoHistory
 import com.mobiledivecontrol.core.DiveProfileState
 import com.mobiledivecontrol.core.SafetyState
 import com.mobiledivecontrol.core.SealState
+import com.mobiledivecontrol.core.vacuumReferenceKpa
 import com.mobiledivecontrol.theme.DiveColors
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -261,26 +262,21 @@ data class VacuumReadout(
  */
 fun vacuumReadout(safety: SafetyState): VacuumReadout? {
     val current = safety.barometricPressureKpa ?: return null
-    // Same reference ladder the adoption logic uses: a captured baseline first, then the dry
-    // water-pressure sensor (true local atmosphere), then assumed sea level. Requiring the
-    // captured baseline alone made the readout vanish exactly when the vacuum was adopted rather
-    // than pumped — adoption is the one path where no baseline can ever have been captured.
-    val ambient = safety.surfaceAmbientKpa
-        ?: safety.waterPressureKpa
-        ?: STANDARD_ATMOSPHERE_KPA
-    val kpa = (ambient - current).coerceAtLeast(0.0)
-    val engaged = safety.sealState in VACUUM_ENGAGED_STATES && kpa > VACUUM_ENGAGED_KPA
-    if (!engaged) return null
-    return VacuumReadout(kpa = kpa, passed = safety.sealState == SealState.Passed)
+    // The stage is asked first: outside a hold there is no number, whatever it would be measured against.
+    val state = safety.sealState
+    if (!holdsVacuum(state)) return null
+    // Measured against the reference the seal monitor uses, so the number matches its verdict:
+    // captured with the cover open, or saved with the hold when the app restarted during it.
+    // Requiring the captured baseline alone made the readout vanish exactly when the vacuum was
+    // adopted rather than pumped; taking the water sensor in its place made a restarted hold read
+    // 2 kPa off at the surface and grow with every metre of depth.
+    val kpa = safety.vacuumReferenceKpa - current
+    return if (kpa > VACUUM_ENGAGED_KPA) VacuumReadout(kpa = kpa, passed = state == SealState.Passed) else null
 }
 
 /** Workflow stages in which the shell is meant to be holding a vacuum. */
-private val VACUUM_ENGAGED_STATES = setOf(
-    SealState.MotorStopping,
-    SealState.WaitingForCoverClosed,
-    SealState.LeakMonitoring,
-    SealState.Passed,
-)
+private fun holdsVacuum(state: SealState): Boolean = state == SealState.MotorStopping ||
+    state == SealState.WaitingForCoverClosed || state == SealState.LeakMonitoring || state == SealState.Passed
 
 /** Below this the reading is sensor noise around ambient, not a vacuum. */
 private const val VACUUM_ENGAGED_KPA = 0.5

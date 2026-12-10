@@ -1,5 +1,6 @@
 package com.mobiledivecontrol.ui.camera
 
+import com.mobiledivecontrol.DiveLog
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -72,7 +73,7 @@ internal fun LatestCaptureProvider(lifecycleOwner: LifecycleOwner?, content: @Co
                         }
                         if (bitmap != null) {
                             cover = item to bitmap
-                            Log.d("DiveGalleryCover", "Cover published: ${item.name}")
+                            DiveLog.d("DiveGalleryCover", "Cover published: ${item.name}")
                             break
                         }
                         if (attempt < 2) delay(150L * (attempt + 1))

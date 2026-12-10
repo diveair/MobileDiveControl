@@ -63,8 +63,19 @@ class CameraStressPlanTest {
             "video.video_stabilization",
             "photo.save_format",
             "video.aspect_ratio",
+            "video.video_format",
+            "hyperlapse.video_format",
         ).forEach { assertTrue(CameraStressPlan.requiresCameraRebind(it), it) }
         assertFalse(CameraStressPlan.requiresCameraRebind("photo.aspect_ratio"))
         assertFalse(CameraStressPlan.requiresCameraRebind("portrait.aspect_ratio"))
+    }
+
+    @Test
+    fun `every video bitrate selector is classified as a rebind`() {
+        CameraStressPlan.modes
+            .flatMap { mode -> CameraCatalog.settingsFor(mode, GalaxyDeviceVariant.S26Ultra) }
+            .filter { it.id.endsWith(".video_bitrate") }
+            .also { assertTrue(it.isNotEmpty()) }
+            .forEach { assertTrue(CameraStressPlan.requiresCameraRebind(it.id), it.id) }
     }
 }

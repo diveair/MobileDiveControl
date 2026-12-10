@@ -99,7 +99,11 @@ object CameraPipelineTelemetry {
         }
     }
 
-    /** Repeating camera-frame heartbeat used only when CameraX forbids a Preview CameraEffect. */
+    /**
+     * Camera-side frame heartbeat for graphs with no per-frame GL or TextureView presentation
+     * signal: direct SurfaceView graphs (session capture callback) and RAW/Ultra HDR graphs
+     * (analyzer). It shows the camera is delivering frames, not that a frame was displayed.
+     */
     fun recordDirectPreviewFrame(atMs: Long = SystemClock.elapsedRealtime()) {
         lastDirectPreviewFrameAt.set(atMs)
         directPreviewFrames.incrementAndGet()
@@ -127,7 +131,7 @@ object CameraPipelineTelemetry {
 
     internal fun recordPortraitBackend(message: String) {
         event("PORTRAIT $message")
-        android.util.Log.i("DiveCameraCtrl", "Portrait $message")
+        com.mobiledivecontrol.DiveLog.i("DiveCameraCtrl", "Portrait $message")
     }
 
     fun recordPreviewSwapFailure(message: String) {
