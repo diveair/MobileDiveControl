@@ -615,3 +615,23 @@ The take stopped when storage ran out (47 MB left) and the app showed no message
 Autofocus during the take: the app requested a one-shot lock after 1.5 s of stillness and released on movement or after 0.65 s of sustained focus loss (7 lock requests in the last two minutes, locks held up to 13 s). The owner reported slow far-to-near catch-up and a macro hold at 3:59 to 4:07 that never focused; that moment was outside the retained log, so the cause is not established.
 
 fix45: the top-right label reads "UHD · 3840×2160".
+
+### Six-minute HDR 60 fps UHD takes, lab fix46 against Samsung Camera (9 December 2026)
+
+Both from skin 38.0 °C, unplugged, one 45 s power window per minute. Samsung Camera set to HDR on, Log off; its mic stayed off while the lab take recorded audio. The owner hand-held and moved the phone for parts of both takes, so the temperature curves are approximate.
+
+| Minute | Lab power | Lab skin at end | Lab status | Samsung power | Samsung skin at end | Samsung status |
+|---|---|---|---|---|---|---|
+| 1 | 4.832 W | 39.9 °C | 0 | 4.443 W | 40.9 °C | 1 |
+| 2 | 4.570 W | 40.8 °C | 1 | 5.164 W | 42.3 °C | 2 |
+| 3 | 5.158 W | 42.0 °C | 2 | 5.148 W | 43.0 °C | 2 |
+| 4 | 4.785 W | 42.6 °C | 2 | 4.301 W | 42.8 °C | 2 |
+| 5 | 4.702 W | 43.0 °C | 2 | 4.388 W | 43.0 °C | 2 |
+| 6 | 4.892 W | 43.7 °C | 2 | 4.712 W | 43.6 °C | 2 |
+| Mean | 4.82 W | | | 4.69 W | | |
+
+Lab app process 66.5 to 68.9 % and cameraserver 26.8 to 31.0 %; Samsung app 32.6 to 38.6 % and cameraserver 15.3 to 18.2 %. System processes outside the two apps were not broken out.
+
+### Autofocus on a close subject, Samsung Camera against lab fix46 (same room, hand-held)
+
+Samsung Camera (lens position sampled from `cmd media.camera watch`, 555 samples in 61 s): far to near in 0.5 to 1 s (slowest 2.5 s), near position 9.5 to 10.0 dioptres held for 3.5 to 9 s stretches. Lab fix46 on the same surface: lens stayed at 2.07 dioptres for 5 s in PASSIVE_SCAN after an app CANCEL, reached 10.0 for 3 s, then swung between 4.8 and 10.0. The app's hold logic sent AF_TRIGGER_START after 1.5 s of stillness in any AF state and CANCEL on movement. fix47 removes both in video modes (continuous autofocus only, as in the pre 22 November build). fix47 is not yet verified on the phone.
