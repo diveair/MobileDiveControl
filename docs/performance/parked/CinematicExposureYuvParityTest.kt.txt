@@ -1,0 +1,460 @@
+package com.mobiledivecontrol.ui.camera
+
+import android.graphics.ImageFormat
+import android.graphics.PixelFormat
+import androidx.camera.core.ImageProxy
+import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.util.Random
+import kotlin.math.abs
+import kotlin.math.floor
+import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+/**
+ * The analysis stream may be bound as YUV_420_888 when nothing needs CameraX's RGBA copy. Every
+ * reading taken from such a frame must equal, bit for bit, the reading the same code took from the
+ * RGBA_8888 frame CameraX would have delivered. The RGBA reference here is built with [neonRgb], a
+ * lane-exact transcription of the arm64 NEON row CameraX 1.7.0 runs (libyuv Android420ToARGBMatrix,
+ * V plane first, kYvuJPEGConstants), independent of the production formulas it checks.
+ *
+ * JUnit 5 (Jupiter), like every other test in this module (app/build.gradle.kts useJUnitPlatform).
+ */
+class CinematicExposureYuvParityTest {
+
+    // ── Reference: CameraX's own conversion ────────────────────────────────────────────────────
+
+    /**
+     * One pixel of the NEON rows of CameraX 1.7.0's libimage_processing_util_jni.so (arm64-v8a;
+     * planar at 0x5988, the two semi-planar byte orders at 0x5a0c and 0x5a90, one arithmetic core),
+     * every 16-bit lane kept:
+     * zip1 duplicates the luma byte into a 16-bit lane (y * 0x0101); umull by YG 16320 and uzp2 keep
+     * the high half; the first chroma plane (V) times 90 and the second (U) times 113 are umull
+     * products; add, then uqsub of the bias (BB 11488, BR 14432; G adds BG 8736 and subtracts
+     * 46 V + 22 U), then uqshrn #6. st4 writes R, G, B and a constant 0xff alpha. Returns 0xRRGGBB.
+     */
+    private fun neonRgb(y: Int, u: Int, v: Int): Int {
+        val first = v
+        val second = u
+        val y1 = ((y * 0x0101 * 16_320) ushr 16) and 0xffff
+        val red = maxOf(0, ((y1 + first * 90) and 0xffff) - 11_488)
+        val green = maxOf(0, ((y1 + 8_736) and 0xffff) - ((first * 46 + second * 22) and 0xffff))
+        val blue = maxOf(0, ((y1 + second * 113) and 0xffff) - 14_432)
+        return (minOf(255, red ushr 6) shl 16) or (minOf(255, green ushr 6) shl 8) or minOf(255, blue ushr 6)
+    }
+
+    private fun jfif(value: Double): Int = floor(value + 0.5).toInt().coerceIn(0, 255)
+
+    // ── Synthetic frames ───────────────────────────────────────────────────────────────────────
+
+    private enum class Chroma { NV21, NV12, PLANAR }
+
+    private class Layout(
+        val width: Int, val height: Int, val yPad: Int, val chroma: Chroma, val chromaPad: Int, val rgbaPad: Int,
+    ) {
+        override fun toString() = "${width}x$height yPad=$yPad $chroma chromaPad=$chromaPad rgbaPad=$rgbaPad"
+    }
+
+    private class Content(val name: String, val luma: (Int, Int) -> Int, val cb: (Int, Int) -> Int, val cr: (Int, Int) -> Int)
+
+    /**
+     * A YUV_420_888 frame laid out the way camera HALs hand them over (each plane's last row stops
+     * at its last pixel; semi-planar U and V are views of one array one byte apart), plus the RGBA
+     * frame CameraX would have delivered for it, rows padded by the layout's rgbaPad.
+     */
+    private class Frame(
+        val layout: Layout,
+        val yBytes: ByteArray, val yRowStride: Int,
+        val uArray: ByteArray, val uStart: Int, val uLength: Int, val uRowStride: Int,
+        val vArray: ByteArray, val vStart: Int, val vLength: Int, val vRowStride: Int,
+        val uvPixelStride: Int,
+        val rgbaBytes: ByteArray, val rgbaRowStride: Int,
+    ) {
+        val width: Int get() = layout.width
+        val height: Int get() = layout.height
+        val yLength: Int get() = yBytes.size
+
+        fun yPlane(limit: Int = yLength): ByteBuffer = ByteBuffer.wrap(yBytes, 0, limit).slice()
+        fun uPlane(limit: Int = uLength): ByteBuffer = ByteBuffer.wrap(uArray, uStart, limit).slice()
+        fun vPlane(limit: Int = vLength): ByteBuffer = ByteBuffer.wrap(vArray, vStart, limit).slice()
+        fun rgba(limit: Int = rgbaBytes.size): ByteBuffer = ByteBuffer.wrap(rgbaBytes, 0, limit).slice()
+
+        fun tightRgba(): ByteArray {
+            val tight = ByteArray(width * height * 4)
+            for (row in 0 until height) System.arraycopy(rgbaBytes, row * rgbaRowStride, tight, row * width * 4, width * 4)
+            return tight
+        }
+    }
+
+    private fun frame(layout: Layout, content: Content): Frame {
+        val width = layout.width
+        val height = layout.height
+        val chromaWidth = (width + 1) / 2
+        val chromaHeight = (height + 1) / 2
+        val yRowStride = width + layout.yPad
+        val y = ByteArray(yRowStride * (height - 1) + width) { 0x5a.toByte() }
+        for (row in 0 until height) for (x in 0 until width) y[row * yRowStride + x] = content.luma(x, row).toByte()
+        val frame = if (layout.chroma == Chroma.PLANAR) {
+            val uStride = chromaWidth + layout.chromaPad
+            val vStride = uStride + 3
+            val u = ByteArray(uStride * (chromaHeight - 1) + chromaWidth) { 0x33.toByte() }
+            val v = ByteArray(vStride * (chromaHeight - 1) + chromaWidth) { 0x44.toByte() }
+            for (cy in 0 until chromaHeight) for (cx in 0 until chromaWidth) {
+                u[cy * uStride + cx] = content.cb(cx, cy).toByte()
+                v[cy * vStride + cx] = content.cr(cx, cy).toByte()
+            }
+            Frame(layout, y, yRowStride, u, 0, u.size, uStride, v, 0, v.size, vStride, 1, ByteArray(0), 0)
+        } else {
+            val stride = 2 * chromaWidth + layout.chromaPad
+            val shared = ByteArray(stride * (chromaHeight - 1) + 2 * chromaWidth) { 0x66.toByte() }
+            val uFirst = layout.chroma == Chroma.NV12
+            for (cy in 0 until chromaHeight) for (cx in 0 until chromaWidth) {
+                val base = cy * stride + 2 * cx
+                shared[base + (if (uFirst) 0 else 1)] = content.cb(cx, cy).toByte()
+                shared[base + (if (uFirst) 1 else 0)] = content.cr(cx, cy).toByte()
+            }
+            val uStart = if (uFirst) 0 else 1
+            Frame(layout, y, yRowStride, shared, uStart, shared.size - 1, stride, shared, 1 - uStart, shared.size - 1, stride,
+                2, ByteArray(0), 0)
+        }
+        val rgbaRowStride = width * 4 + layout.rgbaPad
+        val rgba = ByteArray(rgbaRowStride * (height - 1) + width * 4) { 0x7f.toByte() }
+        for (row in 0 until height) for (x in 0 until width) {
+            val luma = y[row * yRowStride + x].toInt() and 255
+            val cb = frame.uArray[frame.uStart + (row / 2) * frame.uRowStride + (x / 2) * frame.uvPixelStride].toInt() and 255
+            val cr = frame.vArray[frame.vStart + (row / 2) * frame.vRowStride + (x / 2) * frame.uvPixelStride].toInt() and 255
+            val rgb = neonRgb(luma, cb, cr)
+            val offset = row * rgbaRowStride + x * 4
+            rgba[offset] = (rgb ushr 16).toByte()
+            rgba[offset + 1] = (rgb ushr 8).toByte()
+            rgba[offset + 2] = rgb.toByte()
+            rgba[offset + 3] = 0xff.toByte()
+        }
+        return Frame(layout, frame.yBytes, frame.yRowStride, frame.uArray, frame.uStart, frame.uLength, frame.uRowStride,
+            frame.vArray, frame.vStart, frame.vLength, frame.vRowStride, frame.uvPixelStride, rgba, rgbaRowStride)
+    }
+
+    private fun plane(buffer: ByteBuffer, rowStride: Int, pixelStride: Int): ImageProxy.PlaneProxy =
+        Proxy.newProxyInstance(ImageProxy.PlaneProxy::class.java.classLoader, arrayOf(ImageProxy.PlaneProxy::class.java)) { _, method, _ ->
+            when (method.name) {
+                "getBuffer" -> buffer
+                "getRowStride" -> rowStride
+                "getPixelStride" -> pixelStride
+                else -> error("Unexpected plane access: ${method.name}")
+            }
+        } as ImageProxy.PlaneProxy
+
+    private fun image(format: Int, width: Int, height: Int, vararg planes: ImageProxy.PlaneProxy): ImageProxy =
+        Proxy.newProxyInstance(ImageProxy::class.java.classLoader, arrayOf(ImageProxy::class.java)) { _, method, _ ->
+            when (method.name) {
+                "getFormat" -> format
+                "getWidth" -> width
+                "getHeight" -> height
+                "getPlanes" -> planes
+                else -> error("Unexpected image access: ${method.name}")
+            }
+        } as ImageProxy
+
+    private fun Frame.yuvImage(): ImageProxy = image(
+        ImageFormat.YUV_420_888, width, height,
+        plane(yPlane(), yRowStride, 1), plane(uPlane(), uRowStride, uvPixelStride), plane(vPlane(), vRowStride, uvPixelStride),
+    )
+
+    private fun Frame.rgbaImage(): ImageProxy = image(PixelFormat.RGBA_8888, width, height, plane(rgba(), rgbaRowStride, 4))
+
+    private fun CinematicExposureController.meterRgba(frame: Frame, limit: Int = frame.rgbaBytes.size) =
+        meter(frame.rgba(limit), frame.width, frame.height, frame.rgbaRowStride, 4)
+
+    private fun CinematicExposureController.meterFrameYuv(
+        frame: Frame, yLimit: Int = frame.yLength, uLimit: Int = frame.uLength, vLimit: Int = frame.vLength,
+    ) = meterYuv(
+        frame.yPlane(yLimit), frame.yRowStride, 1, frame.uPlane(uLimit), frame.uRowStride,
+        frame.vPlane(vLimit), frame.vRowStride, frame.uvPixelStride, frame.width, frame.height,
+    )
+
+    private fun Frame.sharpnessRgba(limit: Int = rgbaBytes.size) =
+        focusSharpness(rgba(limit), width, height, rgbaRowStride, 4, false, PREVIOUS)
+
+    private fun Frame.sharpnessYuv(yLimit: Int = yLength, uLimit: Int = uLength, vLimit: Int = vLength) =
+        focusSharpnessYuvAsRgba(
+            yPlane(yLimit), yRowStride, 1, uPlane(uLimit), uRowStride, vPlane(vLimit), vRowStride, uvPixelStride,
+            width, height, PREVIOUS,
+        )
+
+    // ── The conversion itself ──────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `production arithmetic equals the CameraX NEON row for every 8-bit input`() {
+        for (y in 0..255) for (u in 0..255) for (v in 0..255) {
+            val expected = neonRgb(y, u, v)
+            val actual = (cameraXRed(y, v) shl 16) or (cameraXGreen(y, u, v) shl 8) or cameraXBlue(y, u)
+            if (actual != expected || cameraXArgb(y, u, v) != (-0x1000000 or expected)) {
+                throw AssertionError("y=$y u=$u v=$v: ${Integer.toHexString(actual)} != ${Integer.toHexString(expected)}")
+            }
+        }
+    }
+
+    @Test
+    fun `CameraX arithmetic is full-range BT601 within one code and keeps neutral grey exact`() {
+        var worst = 0
+        for (y in 0..255) for (u in 0..255) for (v in 0..255) {
+            val cb = u - 128.0
+            val cr = v - 128.0
+            val red = abs(cameraXRed(y, v) - jfif(y + 1.402 * cr))
+            val green = abs(cameraXGreen(y, u, v) - jfif(y - 0.344136 * cb - 0.714136 * cr))
+            val blue = abs(cameraXBlue(y, u) - jfif(y + 1.772 * cb))
+            worst = maxOf(worst, maxOf(red, green, blue))
+        }
+        assertEquals(1, worst)
+        for (y in 0..255) assertEquals(-0x1000000 or (y shl 16) or (y shl 8) or y, cameraXArgb(y, 128, 128), "grey $y")
+        // Panorama's limited-range conversion is a different one; the flag keeps the two apart.
+        assertEquals(-0x1000000 or 0x777777, yuvToArgb(118, 128, 128))
+        assertEquals(-0x1000000 or 0x767676, cameraXArgb(118, 128, 128))
+    }
+
+    // ── Exposure meter ─────────────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `YUV meter equals the meter on the CameraX RGBA copy for every layout and content`() {
+        var nearClipChecked = 0
+        for (layout in LAYOUTS) for (content in contents()) {
+            val frame = frame(layout, content)
+            val expected = CinematicExposureController().meterRgba(frame)
+            val actual = CinematicExposureController().meterFrameYuv(frame)
+            assertEquals(expected, actual, "$layout ${content.name}")
+            if (content === GREY) assertEquals(0.1812, actual.meanLinearLuma, 0.001, "$layout grey 118 is mid grey")
+            if (content === NEAR_CLIP && layout.width == 640 && layout.height == 480) {
+                assertTrue(actual.clippedFraction > 0.5 && actual.clippedFraction < 1.0, "$layout near clip: $actual")
+                nearClipChecked++
+            }
+        }
+        assertEquals(2, nearClipChecked)
+    }
+
+    @Test
+    fun `one controller alternating RGBA and YUV layouts never reuses stale offsets`() {
+        val shared = CinematicExposureController()
+        val frames = LAYOUTS.map { frame(it, GRADIENT) }
+        repeat(2) {
+            for (frame in frames) {
+                val fresh = CinematicExposureController().meterRgba(frame)
+                assertEquals(fresh, shared.meterFrameYuv(frame), "yuv ${frame.layout}")
+                assertEquals(fresh, shared.meterRgba(frame), "rgba ${frame.layout}")
+                assertEquals(fresh, shared.meterFrameYuv(frame), "yuv again ${frame.layout}")
+            }
+        }
+    }
+
+    @Test
+    fun `truncated planes skip exactly the samples a truncated RGBA copy skips`() {
+        for (layout in LAYOUTS) {
+            val frame = frame(layout, contents().last())
+            for (rows in sortedSetOf(0, 1, layout.height / 2, layout.height - 1)) {
+                if (rows >= layout.height) continue
+                for (extra in sortedSetOf(0, layout.width / 2)) {
+                    assertEquals(
+                        CinematicExposureController().meterRgba(frame, rows * frame.rgbaRowStride + 4 * extra),
+                        CinematicExposureController().meterFrameYuv(frame, yLimit = rows * frame.yRowStride + extra),
+                        "$layout luma rows=$rows extra=$extra",
+                    )
+                }
+            }
+            val chromaHeight = (layout.height + 1) / 2
+            for (chromaRows in sortedSetOf(0, 1, chromaHeight / 2)) {
+                if (2 * chromaRows >= layout.height) continue
+                assertEquals(
+                    CinematicExposureController().meterRgba(frame, 2 * chromaRows * frame.rgbaRowStride),
+                    CinematicExposureController().meterFrameYuv(
+                        frame, uLimit = chromaRows * frame.uRowStride, vLimit = chromaRows * frame.vRowStride,
+                    ),
+                    "$layout chroma rows=$chromaRows",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `invalid or unaddressable YUV geometry reads nothing and cannot wrap`() {
+        val frame = frame(LAYOUTS[5], GRADIENT)
+        val meter = CinematicExposureController()
+        val none = CinematicExposureController.Meter(0.0, 0.0)
+        val y = frame.yPlane()
+        val u = frame.uPlane()
+        val v = frame.vPlane()
+        val ys = frame.yRowStride
+        val us = frame.uRowStride
+        val vs = frame.vRowStride
+        val ps = frame.uvPixelStride
+        val w = frame.width
+        val h = frame.height
+        assertEquals(none, meter.meterYuv(y, ys, 1, u, us, v, vs, ps, 0, h))
+        assertEquals(none, meter.meterYuv(y, ys, 1, u, us, v, vs, ps, w, -1))
+        assertEquals(none, meter.meterYuv(y, 0, 1, u, us, v, vs, ps, w, h))
+        assertEquals(none, meter.meterYuv(y, ys, 0, u, us, v, vs, ps, w, h))
+        assertEquals(none, meter.meterYuv(y, ys, 1, u, -us, v, vs, ps, w, h))
+        assertEquals(none, meter.meterYuv(y, ys, 1, u, us, v, 0, ps, w, h))
+        assertEquals(none, meter.meterYuv(y, ys, 1, u, us, v, vs, 0, w, h))
+        val tiny = ByteBuffer.wrap(ByteArray(8) { (-1).toByte() })
+        val max = Int.MAX_VALUE
+        assertEquals(none, meter.meterYuv(tiny, max, max, tiny, max, tiny, max, max, max, max))
+        // The rejected and saturated layouts leave nothing stale behind for a real frame.
+        assertEquals(CinematicExposureController().meterRgba(frame), meter.meterFrameYuv(frame))
+    }
+
+    // ── The other readers that ran on CameraX's RGBA copy ──────────────────────────────────────
+
+    @Test
+    fun `YUV sharpness equals the RGBA sharpness of the CameraX copy with truncated planes included`() {
+        var measured = 0
+        for (layout in LAYOUTS) for (content in contents()) {
+            val frame = frame(layout, content)
+            val expected = frame.sharpnessRgba()
+            assertEquals(expected, frame.sharpnessYuv(), "$layout ${content.name}")
+            if (expected != PREVIOUS) measured++
+        }
+        assertTrue(measured > 0)
+        for (layout in LAYOUTS) {
+            val frame = frame(layout, contents().last())
+            for (rows in sortedSetOf(0, 1, layout.height / 2, layout.height - 1)) {
+                if (rows >= layout.height) continue
+                assertEquals(
+                    frame.sharpnessRgba(rows * frame.rgbaRowStride),
+                    frame.sharpnessYuv(yLimit = rows * frame.yRowStride),
+                    "$layout luma rows=$rows",
+                )
+            }
+            val chromaHeight = (layout.height + 1) / 2
+            for (chromaRows in sortedSetOf(0, 1, chromaHeight / 2)) {
+                if (2 * chromaRows >= layout.height) continue
+                assertEquals(
+                    frame.sharpnessRgba(2 * chromaRows * frame.rgbaRowStride),
+                    frame.sharpnessYuv(uLimit = chromaRows * frame.uRowStride, vLimit = chromaRows * frame.vRowStride),
+                    "$layout chroma rows=$chromaRows",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `pixel reader and underwater estimator read a YUV frame as the CameraX RGBA copy`() {
+        var observations = 0
+        for (layout in LAYOUTS) for (content in contents()) {
+            val frame = frame(layout, content)
+            val fromYuv = AnalysisPixelReader(frame.yuvImage(), cameraXRgba = true)
+            val fromRgba = AnalysisPixelReader(frame.rgbaImage())
+            val xs = IntArray(layout.width) { it }
+            val yuvRow = IntArray(layout.width)
+            val rgbaRow = IntArray(layout.width)
+            for (row in 0 until layout.height) {
+                assertTrue(fromYuv.sampleRow(row, xs, xs.size, yuvRow), "$layout ${content.name} row $row complete")
+                assertTrue(fromRgba.sampleRow(row, xs, xs.size, rgbaRow))
+                assertArrayEquals(rgbaRow, yuvRow, "$layout ${content.name} row $row")
+            }
+            val expected = UnderwaterFrameAnalyzer().analyze(frame.rgbaImage(), 1_000L)
+            val actual = UnderwaterFrameAnalyzer().analyze(frame.yuvImage(), 1_000L, yuvAsCameraXRgba = true)
+            assertEquals(expected, actual, "$layout ${content.name}")
+            if (expected != null) observations++
+        }
+        assertTrue(observations > 0)
+        // Without the flag a YUV frame keeps Panorama's conversion.
+        val grey = frame(LAYOUTS[0], GREY)
+        val legacy: Int? = yuvToArgb(118, 128, 128)
+        assertEquals(legacy, AnalysisPixelReader(grey.yuvImage()).argb(0, 0))
+    }
+
+    @Test
+    fun `packed RGBA for the gesture recognizer is the CameraX frame without row padding`() {
+        for (layout in LAYOUTS) for (content in contents()) {
+            val frame = frame(layout, content)
+            val out = ByteBuffer.allocateDirect(layout.width * layout.height * 4)
+            repeat(2) { pass ->
+                out.position(out.capacity() / 2) // Whatever the previous use left must not matter.
+                packCameraXRgba(
+                    frame.yPlane(), frame.yRowStride, 1, frame.uPlane(), frame.uRowStride,
+                    frame.vPlane(), frame.vRowStride, frame.uvPixelStride, layout.width, layout.height, out,
+                )
+                assertEquals(0, out.position())
+                assertEquals(out.capacity(), out.limit())
+                val packed = ByteArray(out.remaining()).also { out.duplicate().get(it) }
+                assertArrayEquals(frame.tightRgba(), packed, "$layout ${content.name} pass $pass")
+            }
+        }
+        // Geometry the planes cannot hold fails loudly before writing (the recognizer catches the
+        // RuntimeException, logs it and skips the frame): truncated planes, a short output, and
+        // strides whose Int products would overflow.
+        val frame = frame(LAYOUTS[0], GREY)
+        val out = ByteBuffer.allocateDirect(frame.width * frame.height * 4)
+        out.position(8)
+        val w = frame.width
+        val h = frame.height
+        val ps = frame.uvPixelStride
+        assertThrows(IndexOutOfBoundsException::class.java) {
+            packCameraXRgba(frame.yPlane(frame.yLength - 1), frame.yRowStride, 1, frame.uPlane(), frame.uRowStride,
+                frame.vPlane(), frame.vRowStride, ps, w, h, out)
+        }
+        assertThrows(IndexOutOfBoundsException::class.java) {
+            packCameraXRgba(frame.yPlane(), frame.yRowStride, 1, frame.uPlane(frame.uLength - 1), frame.uRowStride,
+                frame.vPlane(), frame.vRowStride, ps, w, h, out)
+        }
+        assertThrows(IndexOutOfBoundsException::class.java) {
+            packCameraXRgba(frame.yPlane(), frame.yRowStride, 1, frame.uPlane(), frame.uRowStride,
+                frame.vPlane(frame.vLength - 1), frame.vRowStride, ps, w, h, out)
+        }
+        assertThrows(IndexOutOfBoundsException::class.java) {
+            packCameraXRgba(frame.yPlane(), frame.yRowStride, 1, frame.uPlane(), frame.uRowStride,
+                frame.vPlane(), frame.vRowStride, ps, w, h, ByteBuffer.allocateDirect(w * h * 4 - 1))
+        }
+        // 2 * Int.MAX_VALUE does not fit an Int; the bound is checked in Long.
+        assertThrows(IndexOutOfBoundsException::class.java) {
+            packCameraXRgba(frame.yPlane(), Int.MAX_VALUE, 1, frame.uPlane(), frame.uRowStride,
+                frame.vPlane(), frame.vRowStride, ps, 2, 3, out)
+        }
+        assertEquals(8, out.position(), "nothing was written")
+        assertEquals(out.capacity(), out.limit())
+    }
+
+    private companion object {
+        const val PREVIOUS = -1.0
+
+        val LAYOUTS = listOf(
+            Layout(640, 480, 0, Chroma.NV21, 0, 0), // Tight NV21, the common camera HAL layout.
+            Layout(640, 480, 64, Chroma.NV21, 64, 0), // Row strides larger than the width.
+            Layout(641, 479, 14, Chroma.PLANAR, 6, 12), // Odd sizes and strides, chroma pixel stride 1.
+            Layout(641, 481, 7, Chroma.NV21, 3, 0), // Odd semi-planar stride.
+            Layout(640, 360, 0, Chroma.NV12, 0, 8), // NV12 (U first), padded RGBA rows.
+            Layout(33, 17, 2, Chroma.PLANAR, 0, 4),
+            Layout(2, 2, 0, Chroma.NV21, 0, 0),
+            Layout(1, 1, 3, Chroma.PLANAR, 1, 0),
+            Layout(64, 48, 0, Chroma.NV12, 2, 0),
+        )
+
+        private val SAT_LUMA = intArrayOf(255, 0, 200, 30, 235, 16, 128, 128)
+        private val SAT_CB = intArrayOf(0, 255, 30, 240, 128, 128, 0, 255)
+        private val SAT_CR = intArrayOf(255, 0, 240, 20, 128, 128, 0, 255)
+
+        val GREY = Content("grey 118", { _, _ -> 118 }, { _, _ -> 128 }, { _, _ -> 128 })
+        val DEEP_GREY = Content("grey 20", { _, _ -> 20 }, { _, _ -> 128 }, { _, _ -> 128 })
+        val GRADIENT = Content(
+            "gradients", { x, y -> (x * 7 + y * 3) and 255 }, { x, _ -> (x * 11) and 255 }, { _, y -> (y * 13 + 40) and 255 },
+        )
+        val SATURATED = Content(
+            "saturated",
+            { x, y -> SAT_LUMA[(x / 8 + y / 8) % 8] },
+            { x, y -> SAT_CB[(x / 4 + y / 4) % 8] },
+            { x, y -> SAT_CR[(x / 4 + 2 * y / 4) % 8] },
+        )
+        val NEAR_CLIP = Content("near clip", { x, y -> 246 + (x + y) % 8 }, { x, _ -> 124 + x % 9 }, { _, y -> 124 + y % 9 })
+
+        /** A fresh seeded generator per call, so every frame built from the list is reproducible. */
+        fun contents(): List<Content> {
+            val random = Random(931L)
+            return listOf(
+                GREY, DEEP_GREY, GRADIENT, SATURATED, NEAR_CLIP,
+                Content("seeded noise", { _, _ -> random.nextInt(256) }, { _, _ -> random.nextInt(256) }, { _, _ -> random.nextInt(256) }),
+            )
+        }
+    }
+}

@@ -1,0 +1,432 @@
+diff --git a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/AnalysisPixelReader.kt b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/AnalysisPixelReader.kt
+index fa7d1ec..63d4467 100644
+--- a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/AnalysisPixelReader.kt
++++ b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/AnalysisPixelReader.kt
+@@ -2,9 +2,15 @@ package com.mobiledivecontrol.ui.camera
+ 
+ import android.graphics.ImageFormat
+ import androidx.camera.core.ImageProxy
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
+ 
+-/** Sparse preview/white-balance sampling; full-resolution YUV conversion uses ImageProxy.toBitmap. */
+-internal class AnalysisPixelReader(image: ImageProxy) {
++/**
++ * Sparse preview/white-balance sampling; full-resolution YUV conversion uses ImageProxy.toBitmap.
++ * With [cameraXRgba] a YUV frame reads as the RGBA frame CameraX would have delivered for it
++ * ([cameraXArgb]); without it YUV keeps the [yuvToArgb] conversion Panorama has always used.
++ */
++internal class AnalysisPixelReader(image: ImageProxy, private val cameraXRgba: Boolean = false) {
+     companion object {
+         /**
+          * Written by [sampleRow] where a pixel lies outside its planes. Every YUV pixel carries
+@@ -74,7 +80,9 @@ internal class AnalysisPixelReader(image: ImageProxy) {
+             val luma = layout.component(firstRow, x)
+             val cb = u?.component(uRow, x / 2) ?: return NO_PIXEL
+             val cr = v?.component(vRow, x / 2) ?: return NO_PIXEL
+-            return if (luma < 0 || cb < 0 || cr < 0) NO_PIXEL else yuvToArgb(luma, cb, cr).toLong() and 0xffffffffL
++            if (luma < 0 || cb < 0 || cr < 0) return NO_PIXEL
++            val argb = if (cameraXRgba) cameraXArgb(luma, cb, cr) else yuvToArgb(luma, cb, cr)
++            return argb.toLong() and 0xffffffffL
+         }
+         val buffer = layout.buffer
+         val offset = firstRow + x * layout.pixelStride
+@@ -95,3 +103,71 @@ internal fun yuvToArgb(y: Int, u: Int, v: Int): Int {
+     val blue = ((luma + 516 * cb + 128) shr 8).coerceIn(0, 255)
+     return -0x1000000 or (red shl 16) or (green shl 8) or blue
+ }
++
++// ── CameraX's own YUV -> RGBA arithmetic ────────────────────────────────────────────────────
++// CameraX 1.7.0 builds an OUTPUT_IMAGE_FORMAT_RGBA_8888 analysis frame with libyuv's
++// Android420ToARGBMatrix, the V plane passed first and kYvuJPEGConstants (full-range BT.601) in
++// 6-bit fixed point. These functions repeat the arm64 NEON and SVE2 rows of its
++// libimage_processing_util_jni.so step for step, so for 8-bit inputs they return exactly the
++// bytes CameraX writes. Chroma is the (x / 2, y / 2) sample of each plane. Inputs are 0..255; the
++// largest intermediate, 255 * 4_194_240 = 1_069_531_200, fits an Int.
++
++/** (y * 0x0101 * 16320) >>> 16: the luma term shared by all three channels. */
++private fun cameraXLuma(y: Int): Int = (y * 4_194_240) ushr 16
++
++/** Saturating subtract to 0 (uqsub), then shift by 6 saturating at 255 (uqshrn #6). */
++private fun cameraXChannel(sum: Int): Int = if (sum <= 0) 0 else minOf(sum ushr 6, 255)
++
++internal fun cameraXRed(y: Int, v: Int): Int = cameraXChannel(cameraXLuma(y) + 90 * v - 11_488)
++
++internal fun cameraXGreen(y: Int, u: Int, v: Int): Int =
++    cameraXChannel(cameraXLuma(y) + 8_736 - (46 * v + 22 * u))
++
++internal fun cameraXBlue(y: Int, u: Int): Int = cameraXChannel(cameraXLuma(y) + 113 * u - 14_432)
++
++internal fun cameraXArgb(y: Int, u: Int, v: Int): Int =
++    -0x1000000 or (cameraXRed(y, v) shl 16) or (cameraXGreen(y, u, v) shl 8) or cameraXBlue(y, u)
++
++/**
++ * Writes the tightly packed RGBA frame CameraX would have delivered for a YUV_420_888 frame into
++ * [out] (R, G, B, 255 per pixel) and flips it. Each chroma sample is read once for its two pixels.
++ * Planes that cannot hold the frame, or an [out] under width * height * 4 bytes, throw
++ * IndexOutOfBoundsException before anything is written. The check is in Long, so every Int offset
++ * below stays under its plane's limit and cannot wrap.
++ */
++internal fun packCameraXRgba(
++    y: ByteBuffer, yRowStride: Int, yPixelStride: Int,
++    u: ByteBuffer, uRowStride: Int, v: ByteBuffer, vRowStride: Int, uvPixelStride: Int,
++    width: Int, height: Int, out: ByteBuffer,
++) {
++    val lastRow = height - 1L
++    val lastX = width - 1L
++    if (width <= 0 || height <= 0 || yRowStride <= 0 || yPixelStride <= 0 ||
++        uRowStride <= 0 || vRowStride <= 0 || uvPixelStride <= 0 ||
++        lastRow * yRowStride + lastX * yPixelStride >= y.limit() ||
++        lastRow / 2 * uRowStride + lastX / 2 * uvPixelStride >= u.limit() ||
++        lastRow / 2 * vRowStride + lastX / 2 * uvPixelStride >= v.limit() ||
++        4L * width * height > out.capacity()
++    ) throw IndexOutOfBoundsException("YUV planes or output cannot hold a ${width}x$height frame")
++    out.clear()
++    out.order(ByteOrder.BIG_ENDIAN)
++    for (row in 0 until height) {
++        val yRow = row * yRowStride
++        val uRow = (row shr 1) * uRowStride
++        val vRow = (row shr 1) * vRowStride
++        var x = 0
++        while (x < width) {
++            val chroma = (x shr 1) * uvPixelStride
++            val cb = u.get(uRow + chroma).toInt() and 255
++            val cr = v.get(vRow + chroma).toInt() and 255
++            val pairEnd = minOf(x + 2, width)
++            while (x < pairEnd) {
++                val luma = y.get(yRow + x * yPixelStride).toInt() and 255
++                out.putInt((cameraXRed(luma, cr) shl 24) or (cameraXGreen(luma, cb, cr) shl 16) or
++                    (cameraXBlue(luma, cb) shl 8) or 0xff)
++                x++
++            }
++        }
++    }
++    out.flip()
++}
+diff --git a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CameraRuntimeController.kt b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CameraRuntimeController.kt
+index a754aa3..92050df 100644
+--- a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CameraRuntimeController.kt
++++ b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CameraRuntimeController.kt
+@@ -3367,10 +3367,20 @@ class CameraRuntimeController(
+      * Deliberately cheap: a horizontal gradient over a subsampled centre crop. It is not an
+      * image-quality metric, only a monotone "is this sharper than that" signal for finding the
+      * plane a subject sits on, so precision matters far less than costing nothing per frame.
++     * [yuvAsRgba]: the frame is YUV standing in for CameraX's RGBA copy; the reading is the same.
+      */
+-    private fun centreSharpness(image: androidx.camera.core.ImageProxy): Double {
++    private fun centreSharpness(image: androidx.camera.core.ImageProxy, yuvAsRgba: Boolean = false): Double {
+         return try {
+-            val plane = image.planes.firstOrNull() ?: return latestSharpness
++            val planes = image.planes
++            val plane = planes.firstOrNull() ?: return latestSharpness
++            if (yuvAsRgba) {
++                if (planes.size < 3) return latestSharpness
++                return focusSharpnessYuvAsRgba(
++                    plane.buffer, plane.rowStride, plane.pixelStride,
++                    planes[1].buffer, planes[1].rowStride, planes[2].buffer, planes[2].rowStride, planes[1].pixelStride,
++                    image.width, image.height, latestSharpness,
++                )
++            }
+             focusSharpness(plane.buffer, image.width, image.height, plane.rowStride,
+                 plane.pixelStride.coerceAtLeast(1), image.format == android.graphics.ImageFormat.YUV_420_888,
+                 latestSharpness)
+@@ -4588,11 +4598,18 @@ class CameraRuntimeController(
+         val portraitPhoto = latestState.activeMode == com.mobiledivecontrol.core.CameraModeId.Portrait
+         val analysisTargetSize = if (panoramaMode) PANORAMA_CAPTURE_SIZE else if (portraitVideo) Size(640, 360) else Size(640, 480)
+         val photoFailureReported = AtomicBoolean(false)
++        // CameraX copies every delivered frame to RGBA before the analyzer runs. Only the portrait
++        // trackers and an armed pointing recognizer need that copy: the exposure meter, the
++        // sharpness probe and the underwater estimator read the YUV planes with CameraX's own
++        // arithmetic (cameraXRed) and get the same numbers. Fixed for this bind: arming the gesture
++        // does not rebind, so a YUV camera converts only the recognizer's own frames.
++        val analysisYuvForRgba = !panoramaMode && !portraitPhoto && !portraitVideo &&
++            !CameraCatalog.pointingGestureArmed(latestState)
+         val analysisBuilder = ImageAnalysis.Builder()
+             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+             // MediaPipe accepts RGB/RGBA. Keeping this one shared 640x480 stream avoids a second
+             // CameraX use case and its extra ISP/scaler cost.
+-            .setOutputImageFormat(if (panoramaMode) ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888 else ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
++            .setOutputImageFormat(if (panoramaMode || analysisYuvForRgba) ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888 else ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+             .setResolutionSelector(
+                 ResolutionSelector.Builder()
+                     .also { selector -> if (portraitVideo) selector.setAspectRatioStrategy(
+@@ -4842,6 +4859,7 @@ class CameraRuntimeController(
+                     val observation = underwaterFrameAnalyzer.analyze(
+                         image,
+                         now,
++                        yuvAsCameraXRgba = analysisYuvForRgba,
+                     )
+                     if (observation != null) lastUnderwaterObservation = observation
+                     updateUnderwaterWhiteBalance(
+@@ -4853,14 +4871,14 @@ class CameraRuntimeController(
+                 val monitorHeldPlane = afLocked && !afTracking && afHoldStartedAtMs > 0L &&
+                     now - lastAfHoldMonitorAtMs >= AF_HOLD_MONITOR_INTERVAL_MS
+                 if (afPullActive || monitorHeldPlane) {
+-                    val sharpness = centreSharpness(image)
++                    val sharpness = centreSharpness(image, analysisYuvForRgba)
+                     latestSharpness = sharpness
+                     if (monitorHeldPlane) {
+                         lastAfHoldMonitorAtMs = now
+                         observeHeldFocusSharpness(sharpness, now)
+                     }
+                 }
+-                updateCinematicExposure(image)
++                updateCinematicExposure(image, analysisYuvForRgba)
+                 if (portraitPhoto && bindGeneration == cameraBindGeneration) portraitTracker?.submit(image, reduceViewfinderLoad) { error ->
+                     if (photoFailureReported.compareAndSet(false, true)) {
+                         Log.e(TAG, "Portrait preview processing failed", error)
+@@ -8097,9 +8115,10 @@ class CameraRuntimeController(
+ 
+     /**
+      * Analysis-thread step of the cinematic exposure loop (see [CinematicExposureController]).
+-     * Cost: one 768-sample meter plus O(1) control math per analysis frame.
++     * Cost: one 768-sample meter plus O(1) control math per analysis frame. [yuvAsRgba]: the
++     * frame is YUV standing in for CameraX's RGBA copy, metered to the same numbers.
+      */
+-    private fun updateCinematicExposure(image: androidx.camera.core.ImageProxy) {
++    private fun updateCinematicExposure(image: androidx.camera.core.ImageProxy, yuvAsRgba: Boolean) {
+         val state = latestState
+         val boundCamera = camera
+         if (cinematicCamera !== boundCamera) {
+@@ -8124,10 +8143,20 @@ class CameraRuntimeController(
+             cinematicExposure.seed(iso, ns)
+         }
+         cinematicExposureActive = true
+-        val plane = image.planes.firstOrNull() ?: return
+-        val meter = cinematicExposure.meter(
+-            plane.buffer, image.width, image.height, plane.rowStride, plane.pixelStride,
+-        )
++        val planes = image.planes
++        val plane = planes.firstOrNull() ?: return
++        val meter = if (yuvAsRgba) {
++            if (planes.size < 3) return
++            cinematicExposure.meterYuv(
++                plane.buffer, plane.rowStride, plane.pixelStride,
++                planes[1].buffer, planes[1].rowStride, planes[2].buffer, planes[2].rowStride, planes[1].pixelStride,
++                image.width, image.height,
++            )
++        } else {
++            cinematicExposure.meter(
++                plane.buffer, image.width, image.height, plane.rowStride, plane.pixelStride,
++            )
++        }
+         val chars = characteristicsFor(boundCameraId(boundCamera))
+         val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return
+         val exposureRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return
+diff --git a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CinematicExposure.kt b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CinematicExposure.kt
+index fbb13b5..5436654 100644
+--- a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CinematicExposure.kt
++++ b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/CinematicExposure.kt
+@@ -133,21 +133,7 @@ internal class CinematicExposureController {
+ 
+     fun meter(buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int = 4): Meter {
+         if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) return Meter(0.0, 0.0)
+-        if (width != sampleWidth || height != sampleHeight ||
+-            rowStride != sampleRowStride || pixelStride != samplePixelStride) {
+-            for (gy in 0 until GRID_H) {
+-                val y = (2L * gy + 1L) * height / (2L * GRID_H)
+-                for (gx in 0 until GRID_W) {
+-                    val x = (2L * gx + 1L) * width / (2L * GRID_W)
+-                    sampleOffsets[gy * GRID_W + gx] = (y * rowStride + x * pixelStride)
+-                        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+-                }
+-            }
+-            sampleWidth = width
+-            sampleHeight = height
+-            sampleRowStride = rowStride
+-            samplePixelStride = pixelStride
+-        }
++        layoutSamples(width, height, rowStride, pixelStride)
+         val lastStart = buffer.limit() - 3
+         var luma = 0.0
+         var clipped = 0
+@@ -164,6 +150,86 @@ internal class CinematicExposureController {
+         return Meter(luma, clipped.toDouble() / sampleOffsets.size)
+     }
+ 
++    private fun layoutSamples(width: Int, height: Int, rowStride: Int, pixelStride: Int) {
++        if (width == sampleWidth && height == sampleHeight &&
++            rowStride == sampleRowStride && pixelStride == samplePixelStride) return
++        for (gy in 0 until GRID_H) {
++            val y = (2L * gy + 1L) * height / (2L * GRID_H)
++            for (gx in 0 until GRID_W) {
++                val x = (2L * gx + 1L) * width / (2L * GRID_W)
++                sampleOffsets[gy * GRID_W + gx] = (y * rowStride + x * pixelStride)
++                    .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
++            }
++        }
++        sampleWidth = width
++        sampleHeight = height
++        sampleRowStride = rowStride
++        samplePixelStride = pixelStride
++    }
++
++    // Chroma offsets of the same samples for [meterYuv]; their luma offsets are [sampleOffsets].
++    private val chromaUOffsets = IntArray(GRID_W * GRID_H)
++    private val chromaVOffsets = IntArray(GRID_W * GRID_H)
++    private var chromaWidth = 0
++    private var chromaHeight = 0
++    private var chromaURowStride = 0
++    private var chromaVRowStride = 0
++    private var chromaPixelStride = 0
++
++    /**
++     * [meter] of the RGBA frame CameraX would have delivered for this YUV_420_888 frame, read at
++     * the same 768 pixels from the Y, U and V planes. Each sample's (r, g, b) is CameraX's own
++     * arithmetic ([cameraXRed]), so the result equals [meter] on CameraX's RGBA copy bit for bit.
++     * U and V share [uvPixelStride], as in CameraX. A sample with a byte past its plane's limit is
++     * skipped, as [meter] skips one past the RGBA limit.
++     */
++    fun meterYuv(
++        yPlane: ByteBuffer, yRowStride: Int, yPixelStride: Int,
++        uPlane: ByteBuffer, uRowStride: Int, vPlane: ByteBuffer, vRowStride: Int, uvPixelStride: Int,
++        width: Int, height: Int,
++    ): Meter {
++        if (width <= 0 || height <= 0 || yRowStride <= 0 || yPixelStride <= 0 ||
++            uRowStride <= 0 || vRowStride <= 0 || uvPixelStride <= 0) return Meter(0.0, 0.0)
++        layoutSamples(width, height, yRowStride, yPixelStride)
++        if (width != chromaWidth || height != chromaHeight || uRowStride != chromaURowStride ||
++            vRowStride != chromaVRowStride || uvPixelStride != chromaPixelStride) {
++            for (gy in 0 until GRID_H) {
++                val y = (2L * gy + 1L) * height / (2L * GRID_H) / 2
++                for (gx in 0 until GRID_W) {
++                    val x = (2L * gx + 1L) * width / (2L * GRID_W) / 2 * uvPixelStride
++                    chromaUOffsets[gy * GRID_W + gx] = (y * uRowStride + x).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
++                    chromaVOffsets[gy * GRID_W + gx] = (y * vRowStride + x).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
++                }
++            }
++            chromaWidth = width
++            chromaHeight = height
++            chromaURowStride = uRowStride
++            chromaVRowStride = vRowStride
++            chromaPixelStride = uvPixelStride
++        }
++        val yLimit = yPlane.limit()
++        val uLimit = uPlane.limit()
++        val vLimit = vPlane.limit()
++        var luma = 0.0
++        var clipped = 0
++        for (sample in sampleOffsets.indices) {
++            val yOffset = sampleOffsets[sample]
++            val uOffset = chromaUOffsets[sample]
++            val vOffset = chromaVOffsets[sample]
++            if (yOffset >= yLimit || uOffset >= uLimit || vOffset >= vLimit) continue
++            val code = yPlane.get(yOffset).toInt() and 255
++            val cb = uPlane.get(uOffset).toInt() and 255
++            val cr = vPlane.get(vOffset).toInt() and 255
++            val r = cameraXRed(code, cr)
++            val g = cameraXGreen(code, cb, cr)
++            val b = cameraXBlue(code, cb)
++            if (r >= 250 || g >= 250 || b >= 250) clipped++
++            val y709 = RED_LINEAR[r] + GREEN_LINEAR[g] + BLUE_LINEAR[b]
++            luma += y709 * WEIGHTS[sample]
++        }
++        return Meter(luma, clipped.toDouble() / sampleOffsets.size)
++    }
++
+     companion object {
+         const val MID_GREY = 0.18
+         const val START_EV = 0.08
+diff --git a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/FocusSharpness.kt b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/FocusSharpness.kt
+index da5c890..bb4e72a 100644
+--- a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/FocusSharpness.kt
++++ b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/FocusSharpness.kt
+@@ -28,6 +28,56 @@ internal fun focusSharpness(
+     return sum.toDouble() / (columns.toLong() * rows)
+ }
+ 
++/**
++ * [focusSharpness] of the RGBA frame CameraX would have delivered for a YUV_420_888 frame: the
++ * same pixels, each read from the three planes with CameraX's arithmetic ([cameraXRed]), so the
++ * reading equals the RGBA one exactly. U and V share [uvPixelStride], as in CameraX.
++ */
++internal fun focusSharpnessYuvAsRgba(
++    y: ByteBuffer, yRowStride: Int, yPixelStride: Int,
++    u: ByteBuffer, uRowStride: Int, v: ByteBuffer, vRowStride: Int, uvPixelStride: Int,
++    width: Int, height: Int, previous: Double,
++): Double {
++    val left = width / 3
++    val top = height / 3
++    val columns = ((2L * width / 3 - left - 1) / 4).toInt()
++    val rows = ((2L * height / 3 - top + 3) / 4).toInt()
++    if (columns <= 0 || rows <= 0 || yRowStride <= 0 || yPixelStride <= 0 ||
++        uRowStride <= 0 || vRowStride <= 0 || uvPixelStride <= 0) return previous
++    // Offsets grow with x and y, so the last row's last column bounds every read.
++    val lastX = left + 4L * columns
++    val lastY = top + 4L * (rows - 1)
++    if (lastY * yRowStride + lastX * yPixelStride >= y.limit() ||
++        lastY / 2 * uRowStride + lastX / 2 * uvPixelStride >= u.limit() ||
++        lastY / 2 * vRowStride + lastX / 2 * uvPixelStride >= v.limit()) return previous
++    var sum = 0L
++    repeat(rows) { row ->
++        val py = top + 4 * row
++        val yRow = py * yRowStride
++        val uRow = (py / 2) * uRowStride
++        val vRow = (py / 2) * vRowStride
++        var px = left
++        var previousLuma = cameraXRgbaLuma(y, u, v, yRow + px * yPixelStride, uRow + px / 2 * uvPixelStride,
++            vRow + px / 2 * uvPixelStride)
++        repeat(columns) {
++            px += 4
++            val current = cameraXRgbaLuma(y, u, v, yRow + px * yPixelStride, uRow + px / 2 * uvPixelStride,
++                vRow + px / 2 * uvPixelStride)
++            sum += abs(current - previousLuma)
++            previousLuma = current
++        }
++    }
++    return sum.toDouble() / (columns.toLong() * rows)
++}
++
++/** The RGBA path's (77 r + 150 g + 29 b) >>> 8, from CameraX's r, g, b for this YUV pixel. */
++private fun cameraXRgbaLuma(y: ByteBuffer, u: ByteBuffer, v: ByteBuffer, yOffset: Int, uOffset: Int, vOffset: Int): Int {
++    val luma = y.get(yOffset).toInt() and 255
++    val cb = u.get(uOffset).toInt() and 255
++    val cr = v.get(vOffset).toInt() and 255
++    return (77 * cameraXRed(luma, cr) + 150 * cameraXGreen(luma, cb, cr) + 29 * cameraXBlue(luma, cb)) ushr 8
++}
++
+ private inline fun gradientSum(
+     left: Int, top: Int, columns: Int, rows: Int, rowStride: Int, pixelStride: Int,
+     luma: (Int) -> Int,
+diff --git a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/PointingGestureRecognizer.kt b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/PointingGestureRecognizer.kt
+index e3dd015..33a30cc 100644
+--- a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/PointingGestureRecognizer.kt
++++ b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/PointingGestureRecognizer.kt
+@@ -198,6 +198,21 @@ internal class PointingGestureRecognizer(
+         val plane = image.planes.first()
+         val packedRowBytes = image.width * 4
+         val packedByteCount = packedRowBytes * image.height
++        if (image.format == android.graphics.ImageFormat.YUV_420_888) {
++            // A camera bound while the gesture was off delivers YUV (analysisYuvForRgba in
++            // CameraRuntimeController). Arming does not rebind, so rebuild the exact RGBA frame
++            // CameraX would have delivered, and only for the frames this recognizer analyses.
++            val planes = image.planes
++            val packed = packedRgbaBuffer
++                ?.takeIf { it.capacity() == packedByteCount }
++                ?: ByteBuffer.allocateDirect(packedByteCount).also { packedRgbaBuffer = it }
++            packCameraXRgba(
++                plane.buffer, plane.rowStride, plane.pixelStride,
++                planes[1].buffer, planes[1].rowStride, planes[2].buffer, planes[2].rowStride, planes[1].pixelStride,
++                image.width, image.height, packed,
++            )
++            return packed
++        }
+         if (plane.pixelStride == 4 && plane.rowStride == packedRowBytes) {
+             // The recognizer call is synchronous and runs inside image.use, so this is a safe
+             // zero-copy view of CameraX's plane. MPImage.close does not own/recycle ByteBuffers.
+diff --git a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/UnderwaterFrameAnalyzer.kt b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/UnderwaterFrameAnalyzer.kt
+index fc643b6..b96816b 100644
+--- a/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/UnderwaterFrameAnalyzer.kt
++++ b/app/src/main/kotlin/com/mobiledivecontrol/ui/camera/UnderwaterFrameAnalyzer.kt
+@@ -63,8 +63,10 @@ internal class UnderwaterFrameAnalyzer {
+     fun analyze(
+         image: ImageProxy,
+         timestampMillis: Long,
++        /** The frame is YUV standing in for CameraX's RGBA copy: read it with CameraX's arithmetic. */
++        yuvAsCameraXRgba: Boolean = false,
+     ): UnderwaterFrameObservation? {
+-        val reader = AnalysisPixelReader(image)
++        val reader = AnalysisPixelReader(image, cameraXRgba = yuvAsCameraXRgba)
+         // CameraX supplies this analysis leg as 8-bit sRGB even when VideoCapture's independent
+         // encoder surface is 10-bit HLG. Analyze the transfer actually present in this buffer.
+         val transfer = SRGB_TO_LINEAR

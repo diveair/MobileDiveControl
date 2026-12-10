@@ -37,6 +37,12 @@ class FocusRegressionInstrumentation : Instrumentation() {
                 report.put("probe", FocusTargetProbe.run(targetContext, args.getString("sweep") == "true")).put("passed", true)
                 return
             }
+            if (args.getString("probeIdlePower") == "true") {
+                report.put("probe", IdlePowerProbe.run(targetContext, args.getString("variant") ?: "base",
+                    args.getString("holdSeconds")?.toInt() ?: 85, args.getString("iso")?.toInt() ?: 25,
+                    args.getString("exposureNs")?.toLong() ?: 3_790_381L)).put("passed", true)
+                return
+            }
             if (args.getString("probeInfinity") == "true") {
                 report.put("probe", InfinityFocusProbe.run(targetContext, args.getString("physical") ?: "5"))
                 report.put("passed", true)

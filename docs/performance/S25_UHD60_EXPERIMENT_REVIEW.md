@@ -662,3 +662,34 @@ Unplugged, untouched, display brightness 0.121, one 45 s window every 3 minutes,
 | 27 | 2.329 W | 37.8 to 37.8 °C | 112 % | 23.5 % | 19.8 % |
 
 Thermal status 0 throughout, preview 29.998 fps, GPU busy 9.0 to 9.1 %. Skin temperature levelled at 37.6 to 37.8 °C from minute 15 on a steady 2.32 W. Home screen with no camera straight afterwards: 0.428 W (one 45 s window). The live viewfinder therefore costs about 1.9 W above the phone's floor. Owner's requirement of 10 December: no camera mode's viewfinder may heat the phone while not recording, with preview, focus, exposure, ISO and shutter unchanged.
+
+### Idle viewfinder: where the 1.9 W goes (10 December 2026) — only frame rate moves it
+
+Isolated Camera2 probe (`IdlePowerProbe`, test package) reproducing the lab app's idle session: three streams (1920 × 1080 preview delivered as 10-bit HLG, 640 × 480 YUV, 3840 × 2160 encoder input that carries no frames while idle), the same eight HAL session keys, sensor mode 11, 29.998 fps. Thirty-one 45 s windows, unplugged, display brightness 0.439. Ten baselines: 2.01 to 2.14 W, camera HAL 100 to 107 %; noise floor 0.13 W on the mean, 0.09 W on the median.
+
+| Change to the session | Power against baseline (mean / median) | Camera HAL | Verdict |
+|---|---|---|---|
+| No 640 × 480 analysis stream | −0.10 / −0.03 W | 103 % | within noise |
+| Analysis stream 320 × 240 | −0.05 / −0.01 W | 106 % | no effect |
+| SDR instead of HDR (`recordingDrMode` 0 or unset) | −0.07 / −0.03 W | 106 % | no effect |
+| Encoder stream SDR profile | +0.16 / +0.20 W | 105 % | costs more (sensor mode 10) |
+| No 4K encoder stream | +0.06 / +0.10 W | 110 % | no saving (sensor mode 10) |
+| Camera auto exposure on | +0.07 / +0.09 W | 108 % | no effect |
+| Noise reduction off or high quality, edge off, hot pixel off, optical stabilisation off, capture intent PREVIEW | −0.04 to +0.03 W | 105 to 107 % | no effect |
+| Video stabilisation on | +0.15 / +0.16 W | 118 % | costs more |
+| `recordingMaxFps` unset | +0.08 / +0.06 W | 145 % | HAL load up |
+| Frame duration 41.67 ms (24 fps) | −0.19 / −0.19 W | 93 % | saves |
+| Frame duration 66.67 ms (15 fps) | −0.46 / −0.41 W | 60 % | saves |
+
+Camera HAL load follows frame rate almost linearly, about 0.03 W per frame per second. No request key, processing mode or stream change saves power. A lower idle frame rate changes viewfinder motion, which the owner's rule ("without affecting the preview") excludes; not built. The probe, which draws nothing, used about 0.30 W less than the lab app (2.04 against 2.35 W), but the display ran at 120 Hz under the probe and 60 Hz under the lab app, so that difference is an upper bound on the app's own drawing cost, not a measurement of it.
+
+### YUV analysis frames in place of CameraX's RGBA copy (10 December 2026) — no power saving, parked
+
+Patch: the 640 × 480 analysis stream stays YUV in every mode except Portrait, Portrait Video and Panorama; the exposure meter, sharpness probe and underwater estimator read the three planes with CameraX's own conversion arithmetic (matched for all 256³ inputs off-phone; nine new unit tests; debug 481, Depth Lab 483, release 481, 0 failures). Lab app, Pro Video HDR 60 UHD idle, 120 s windows alternating builds, unplugged, brightness 0.439:
+
+| Build | Power (three windows) | App CPU | `CameraX-camerax` thread | Camera HAL |
+|---|---|---|---|---|
+| fix47 | 2.275, 2.282, 2.302 W | 22.6, 21.9, 25.3 % | 3.6, 3.6, 3.8 % | 108 to 109 % |
+| YUV patch | 2.304, 2.295, 2.284 W | 19.7, 19.2, 20.4 % | 1.0, 1.0, 1.0 % | 108 % |
+
+The conversion thread fell by 2.6 points and power did not change (means 2.286 against 2.294 W). Exposure and shutter chips read the same on both. Not installed and not in the source tree: the patch moves when frames reach the exposure loop, and its effect on exposure ramps was not measured, so with no power gain it is not worth that risk. Patch and test kept in [parked](parked/). The phone was left on fix47.
