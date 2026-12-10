@@ -3526,6 +3526,10 @@ class CameraRuntimeController(
             }
             return
         }
+        // Video keeps the camera's continuous autofocus and never locks it (9 Dec 2026, S25): a lock
+        // taken while the camera was still scanning froze a soft plane, and each release restarted
+        // the scan. The pre 22 November build ran continuous autofocus with no triggers.
+        if (latestState.activeMode.captureType == CameraCaptureType.Video) return
         // The settle fallback fires in any AF state: a low-contrast scene can leave CAF in
         // PASSIVE_SCAN or PASSIVE_UNFOCUSED, and the hold must still engage there.
         if (afLockStartDue(state, settleTimedOut = now - afLockEligibleAtMs >= AF_LOCK_RESULT_TIMEOUT_MS)) {
