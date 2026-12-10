@@ -605,3 +605,13 @@ Recording on fix44, one 45 s window: 4.462 W, 59.77 fps, 11 frames missing. Save
 Not measured: shutter-press to first-frame latency on fix44 against fix43; exposure continuity across record start; manual-exposure graphs.
 
 Recording comparison caveat found afterwards: the lab takes recorded audio (`audio=true`) while Samsung's microphone was off, and Samsung's recorder may run outside its app process, so the 0.39 W recording gap is not yet a like-for-like figure.
+
+### Owner's 10 min 29 s take on fix44 (9 December 2026, HDR 60 fps UHD, lab app, hand-held)
+
+Read-only sample at the 10-minute mark: 4.973 W, skin 44.7 to 44.9 °C, thermal status 2 then 3, camera HAL 206 %, app 73.5 %, 59.83 fps with 8 frames missing in 55 s. Owner's notes: warm at 3 min, more than moderately warm at 4:42, hot at 6:00. Saved file: 629.4 s, 37,675 frames, 59.86 fps, 76 double intervals, audio present, 9.46 GB. No matched Samsung Camera take of this length exists yet.
+
+The take stopped when storage ran out (47 MB left) and the app showed no message. fix46 adds a visible "Storage full" message on that finalize error for the CameraX recorder; the other recorders are not yet covered. Not installed: the phone has no room for the package.
+
+Autofocus during the take: the app requested a one-shot lock after 1.5 s of stillness and released on movement or after 0.65 s of sustained focus loss (7 lock requests in the last two minutes, locks held up to 13 s). The owner reported slow far-to-near catch-up and a macro hold at 3:59 to 4:07 that never focused; that moment was outside the retained log, so the cause is not established.
+
+fix45: the top-right label reads "UHD · 3840×2160".

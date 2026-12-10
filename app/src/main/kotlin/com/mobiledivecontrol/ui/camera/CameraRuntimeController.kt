@@ -5557,6 +5557,14 @@ class CameraRuntimeController(
                     if (event.hasError()) {
                         Log.w(TAG, "Recording finalize error ${event.error}; keepingTake=$keepTake", event.cause)
                     }
+                    // A take that ran out of space must not end silently (9 Dec 2026: a 10 min 28 s
+                    // take stopped with no message).
+                    if (event.error == VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE) {
+                        reportRuntimeFailure(
+                            if (keepTake) "Storage full. Recording stopped; the take was saved."
+                            else "Storage full. Recording stopped; nothing was saved.",
+                        )
+                    }
                     cameraRequestHandler.post {
                         val reviewBoundary = recordingSegmentFinalizingForReview
                         activeRecording = null

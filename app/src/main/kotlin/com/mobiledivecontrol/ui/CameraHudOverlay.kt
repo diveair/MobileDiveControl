@@ -466,7 +466,7 @@ internal fun currentCameraHdrLogLabel(camera: CameraState, settings: List<Camera
 /** Expand video-quality shorthand into the exact encoded frame dimensions shown in the HUD. */
 internal fun detailedResolutionLabel(value: String): String = when (value) {
     "8K" -> "8K · 7680×4320"
-    "UHD 4K" -> "UHD 4K · 3840×2160"
+    "UHD 4K" -> "UHD · 3840×2160"
     "FHD" -> "FHD · 1920×1080"
     "FHD 1920×824" -> "FHD · 1920×824"
     "HD 720p" -> "HD · 1280×720"

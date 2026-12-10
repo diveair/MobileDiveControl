@@ -88,7 +88,7 @@ class CameraHudOverlayLayoutTest {
     @Test
     fun `video shorthand expands to exact frame dimensions`() {
         assertEquals("8K · 7680×4320", detailedResolutionLabel("8K"))
-        assertEquals("UHD 4K · 3840×2160", detailedResolutionLabel("UHD 4K"))
+        assertEquals("UHD · 3840×2160", detailedResolutionLabel("UHD 4K"))
         assertEquals("FHD · 1920×1080", detailedResolutionLabel("FHD"))
         assertEquals("HD · 1280×720", detailedResolutionLabel("HD 720p"))
         assertEquals("SD · 720×480", detailedResolutionLabel("SD 480p"))
@@ -118,7 +118,7 @@ class CameraHudOverlayLayoutTest {
     fun `dynamic range prefix follows every video resolution`() {
         val dimensions = mapOf(
             "8K" to "8K · 7680×4320",
-            "UHD 4K" to "UHD 4K · 3840×2160",
+            "UHD 4K" to "UHD · 3840×2160",
             "FHD" to "FHD · 1920×1080",
             "HD 720p" to "HD · 1280×720",
             "SD 480p" to "SD · 720×480",
