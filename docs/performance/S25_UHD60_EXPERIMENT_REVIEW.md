@@ -693,3 +693,25 @@ Patch: the 640 × 480 analysis stream stays YUV in every mode except Portrait, P
 | YUV patch | 2.304, 2.295, 2.284 W | 19.7, 19.2, 20.4 % | 1.0, 1.0, 1.0 % | 108 % |
 
 The conversion thread fell by 2.6 points and power did not change (means 2.286 against 2.294 W). Exposure and shutter chips read the same on both. Not installed and not in the source tree: the patch moves when frames reach the exposure loop, and its effect on exposure ramps was not measured, so with no power gain it is not worth that risk. Patch and test kept in [parked](parked/). The phone was left on fix47.
+
+### Fifteen-minute per-process watch, lab fix47, Pro Video HDR 60 fps UHD, not recording (10 December 2026, 17:03 to 17:19)
+
+Owner opened the app; unplugged, untouched, display brightness 0.411, read-only. Fifteen 50 s windows: 2.326 to 2.449 W, mean 2.37 W. Skin 35.8 °C at the start, 38.0 °C from minute 12 and level for the last three windows; thermal status 0; preview 29.998 fps; GPU busy 9.0 to 9.4 %. Whole-phone processor time from `/proc/<pid>/stat` snapshots 938 s apart (percent of one core; 999 processes; total 210 %):
+
+| Process | Share |
+|---|---|
+| Samsung camera provider (camera HAL) | 109.1 % |
+| Lab app | 26.4 % |
+| cameraserver | 20.1 % |
+| system_server | 7.5 % |
+| surfaceflinger | 7.2 % |
+| Display kernel threads (`crtc_commit`, `crtc_event`) | 6.1 % |
+| Display composer service | 5.2 % |
+| Camera kernel workers (`crm_workq`, `icp`, `synx`, `msm_cvp`) | about 5.5 % |
+| logd | 2.3 % |
+| Bluetooth (app and HAL) | 2.1 % |
+| Sensors HAL | 1.9 % |
+| GPU kernel threads (`kgsl`) | 1.5 % |
+| Everything else (about 950 processes) | about 15 % |
+
+Lab app threads: binder 5 to 6 %, `CameraX-camerax` 3.8 %, `GL-FocusPeak` 3.7 %, main 3 to 3.5 %, `CXCP-Camera-H` 1.7 %, `pool-8-thread` 1.5 %, `RenderThread` 1.1 to 1.6 %, `HeapTaskDaemon` 1.2 %, `CameraX-core_ca` 1.2 %. The camera HAL, cameraserver and the camera kernel workers together take about 135 of the 210 %.
