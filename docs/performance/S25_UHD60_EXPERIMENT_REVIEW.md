@@ -643,3 +643,22 @@ Isolated probe (`FocusTargetProbe`, one 1920 × 1080 YUV stream, TEMPLATE_RECORD
 fix48 fed lens code minus 45 × that value into the eased follower; it never started on a still phone. fix49 started it once the camera reported focus. Result in the lab app (UHD 60 HDR, app auto exposure): the value stayed at 4.78109 on every frame while the lens moved from code 1031 to 772, so the lens ran to the end of its travel and stayed there (once towards near, once towards far). The owner saw no focus change. Both apps were put back on fix47 and `AF_FOLLOW_ENABLED` is false again.
 
 Cause of the failure: the signal was verified in the probe's session but not in the application's session, where it does not update with autofocus off. Which difference freezes it (application auto exposure with camera AE off, 60 fps, three streams, HDR) is not yet known.
+
+### Thirty-minute viewfinder watch, lab fix47, Pro Video HDR 60 fps UHD, not recording (10 December 2026)
+
+Unplugged, untouched, display brightness 0.121, one 45 s window every 3 minutes, read-only.
+
+| Minute | Power | Skin start to end | Camera HAL | App | cameraserver |
+|---|---|---|---|---|---|
+| 0 | 2.271 W | 34.1 to 34.6 °C | 110 % | 24.9 % | 19.2 % |
+| 3 | 2.326 W | 35.5 to 35.7 °C | 112 % | 24.8 % | 18.8 % |
+| 6 | 2.356 W | 36.4 to 36.7 °C | 112 % | 23.7 % | 18.7 % |
+| 9 | 2.336 W | 37.1 to 37.2 °C | 112 % | 25.6 % | 19.5 % |
+| 12 | 2.303 W | 37.3 to 37.5 °C | 111 % | 22.6 % | 18.7 % |
+| 15 | 2.345 W | 37.7 to 37.7 °C | 111 % | 24.4 % | 19.4 % |
+| 18 | 2.306 W | 37.7 to 37.6 °C | 112 % | 25.2 % | 20.1 % |
+| 21 | 2.297 W | 37.6 to 37.6 °C | 112 % | 23.5 % | 19.3 % |
+| 24 | 2.307 W | 37.5 to 37.6 °C | 112 % | 22.4 % | 19.2 % |
+| 27 | 2.329 W | 37.8 to 37.8 °C | 112 % | 23.5 % | 19.8 % |
+
+Thermal status 0 throughout, preview 29.998 fps, GPU busy 9.0 to 9.1 %. Skin temperature levelled at 37.6 to 37.8 °C from minute 15 on a steady 2.32 W. Home screen with no camera straight afterwards: 0.428 W (one 45 s window). The live viewfinder therefore costs about 1.9 W above the phone's floor. Owner's requirement of 10 December: no camera mode's viewfinder may heat the phone while not recording, with preview, focus, exposure, ISO and shutter unchanged.
