@@ -545,3 +545,44 @@ An isolated build added an Android performance-hint session for the single threa
 | System display brightness readback | 0.700 | 0.431 |
 
 The files contained 6,415 and 6,433 frames of full-range 3840 × 2160 HLG HEVC with stereo AAC. The preview p95 was 16.67 ms in each. The central trace windows already showed 25 and 16 long intervals at exposure start. Both batteries rose 3.5 °C in the first 90 seconds. Each configuration was measured once and adaptive brightness differed despite identical user preferences, limiting attribution of the timing and temperature differences. The experiment does not qualify a cooler UHD60 recorder. [Measurements](S25_UHD60_INDEX_AND_CAMERA_EVIDENCE.json)
+
+## 9 December 2026: builds fix31 to fix43 and matched windows on a cool phone
+
+All power figures are battery-rail averages on SM-S931W, unplugged, Wi-Fi debugging, Pro Video UHD 60 fps with Log on and HDR disabled in both apps, display at 60 Hz and brightness 0.407. One window per row unless stated.
+
+### What was tried
+
+| Build | Change | Outcome |
+|---|---|---|
+| fix33, fix34 | App-driven eased focus follow (AF off, lens driven toward `samsung.android.control.dofSingleData` target) | Unsuccessful. The target value stops updating once AF is off (one value held for 16 to 17 s), so focus stopped short of infinity. Rolled back; `AF_FOLLOW_ENABLED = false` |
+| fix35 | Camera autofocus keeps tracking during video pans; lock only after 1.5 s of stillness (320 ms kept for stills) | Not yet verified on the phone |
+| fix36 to fix40 | Auto exposure slew limit 9 then 18 stops per second; per-frame writes above 3 stops per second; centre weighting sigma 0.17 then 0.21 | Owner judged 9 "better", 18 with sigma 0.21 "a lot better". Sigma 0.17 was too jumpy. Power not measured separately |
+| fix41 | Pointing-gesture recognizer runs only when armed in Options (default off); compass, gravity, gyro and focus-motion gyro at 100 ms | Measured below |
+| fix42 | Screen brightness entry in the Modes menu | Power effect not measured |
+| fix43 | Logging switch in Diagnostics | Power effect not measured |
+
+Legacy app trace (pre 22 November build): UHD 30 fps SDR, 1440 × 1080 viewfinder plus 3840 × 2160 stream, no analysis stream, continuous autofocus with no triggers, lens moving 98 % of the time during a pan. The lab app at 60 fps moved 43 % of the time and locked mid-pan. Peak lens speed was about 15 dioptres per second in the lab app, the legacy app and Samsung Camera alike. Whether 30 against 60 fps explains the difference is untested.
+
+### Viewfinder, 90-second windows (fix43)
+
+| Run | Power | GPU busy | App CPU | Camera HAL | cameraserver | Skin start to end |
+|---|---|---|---|---|---|---|
+| Lab, first | 3.253 W | 7.3 % | 40.7 % | 170 % | 31.0 % | 37.1 to 38.0 °C |
+| Samsung Camera | 3.297 W | 16.6 % | 39.5 % | 178 % | 15.5 % | 39.0 to 39.0 °C |
+| Lab, second | 3.241 W | 7.1 % | 37.2 % | 171 % | 30.9 % | 39.0 to 39.6 °C |
+
+Lab preview 59.86 and 59.80 fps, 12 and 19 frames missing of about 6,155. On 8 December the lab viewfinder drew 3.40 W against 3.07 to 3.12 W for Samsung; the lab figure has fallen by about the 0.20 W earlier attributed to the gesture recognizer. Samsung's figure is higher than on 8 December and that is unexplained, so parity rests on one Samsung window.
+
+### Recording, 45-second windows (fix43)
+
+| Run | Power | GPU busy | App CPU | Camera HAL | cameraserver | Codec | Skin start to end |
+|---|---|---|---|---|---|---|---|
+| Lab, first | 4.599 W | 8.1 % | 65.1 % | 178 % | 27.1 % | 16.1 % | 39.3 to 40.4 °C |
+| Samsung Camera | 4.199 W | 14.8 % | 32.7 % | 190 % | 16.4 % | 13.6 % | 39.6 to 40.5 °C |
+| Lab, second | 4.576 W | 8.2 % | 65.6 % | 177 % | 27.6 % | 16.1 % | 40.0 to 41.1 °C |
+
+Lab threads while recording: CameraX Recorder 13.8 %, binder 10.7 to 11.6 %, CameraX camera 7.8 %, focus-peaking GL 7.3 %, main 4.4 %, MediaCodec looper 4.3 %. Lab file growth about 1.06 GB in 78 s. The recording gap is about 0.39 W and is the largest measured difference from Samsung Camera that remains. Not matched: Samsung's microphone was off; the lab app's audio state and both bitrates were not compared in these windows.
+
+### Not yet tried
+
+30 fps viewfinder when not recording; YUV instead of RGBA analysis frames; focus-peaking luma read and accuracy change; pressure telemetry stripped from the HUD state; per-frame capture-result reads on demand.
